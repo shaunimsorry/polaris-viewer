@@ -23,7 +23,9 @@ proven only when
      exactly, and the `on` reason text is absent (phase B runs only if A matched).
 Something else going wrong never counts. The switches are set only through the
 environment (helper.OFF_VAR); any helper process with a switch set prints
-`selfcheck mode: would exit N` and exits 2, which is what the probes read.
+`selfcheck mode: would exit N` and exits 2. The probes read N from the text and also
+check the real exit code: it must be 2, except in the one probe (`selfcheck-exit`)
+whose job is to show that this holds.
 
 Browser probes build a temporary root from the real tests/runner.html, tests/runner.js
 and src/core/testhooks.js plus small fixture files (strings below), and run the real
@@ -47,6 +49,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 TOOLS = pathlib.Path(__file__).resolve().parent
@@ -245,19 +248,86 @@ FIXTURES = {
     'fail': suite(case('plain failure', 'fx-b', "if (value('fx-b')) throw new Error('planted'); throw new Error('plain failure');")),
 }
 
-def run_plan_check(work, off_name):
-    """judge() with a plan of 2 files and a result that covers only one."""
-    plan = {'files': ['tests/a.test.js', 'tests/b.test.js'], 'runTimeoutMs': 10000}
+def fake_result(announced):
+    """A result with one passing test in tests/a.test.js, whose file announced `announced` tests."""
     run = dict(threw=None, uncaught=[], gpu=[], scopes=0, lost=None, timers=0, hits=[], ms=1, timedOut=False, harness=None)
     hit = [{'name': 'fx-b', 'from': '/src/fx/value.js'}]
-    result = {'files': [{'path': 'tests/a.test.js', 'error': None, 'tests': 1}], 'late': [], 'stopped': None, 'ms': 1,
-              'tests': [{'file': 'tests/a.test.js', 'name': 't', 'break': 'fx-b', 'malformed': None, 'runs': [
-                  dict(run, kind='normal'), dict(run, kind='broken', threw='planted', hits=hit), dict(run, kind='normal')]}]}
+    return {'files': [{'path': 'tests/a.test.js', 'error': None, 'tests': announced}], 'late': [], 'stopped': None, 'ms': 1,
+            'tests': [{'file': 'tests/a.test.js', 'name': 't', 'break': 'fx-b', 'malformed': None, 'runs': [
+                dict(run, kind='normal'), dict(run, kind='normal'), dict(run, kind='broken', threw='planted', hits=hit),
+                dict(run, kind='normal')]}]}
+
+
+def judged(off_name, plan, result):
     with switched(off_name):
         try:
             return f"judged exit {helper.judge(plan, result)['exit']}"
         except helper.HarnessError as e:
             return f'harness error: {e}'
+
+
+def run_plan_check(work, off_name):
+    """judge() with a plan of 2 files and a result that covers only one."""
+    plan = {'files': ['tests/a.test.js', 'tests/b.test.js'], 'runTimeoutMs': 10000, 'filter': ''}
+    return judged(off_name, plan, fake_result(1))
+
+
+def run_not_run(work, off_name):
+    """judge() with a file that announced 2 tests, of which only 1 ran, and no filter."""
+    plan = {'files': ['tests/a.test.js'], 'runTimeoutMs': 10000, 'filter': ''}
+    return judged(off_name, plan, fake_result(2))
+
+
+def run_serve_dirs(work, off_name):
+    """`serve` policy: the viewer pages and src/ are served; tests/, team/ and other root files are not."""
+    root = make_root(work, 'serve-' + (off_name or 'on'), {
+        'index.html': 'i', 'stats.html': 's', 'src/a.txt': 'a', 'tests/x': 't', 'team/x': 'secret', 'README.md': 'r'})
+    with switched(off_name):  # the policy is chosen when the server starts
+        server, port = helper.start_serve(root)
+    try:
+        paths = ['/', '/index.html', '/stats.html', '/src/a.txt', '/tests/x', '/team/x', '/README.md']
+        return ' '.join(str(http_get(port, p)[0]) for p in paths)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def run_pool(tasks, parallel):
+    """Run callables on a thread pool; results in order. On Ctrl-C the queued tasks are dropped."""
+    pool = concurrent.futures.ThreadPoolExecutor(parallel)
+    try:
+        futures = [pool.submit(t) for t in tasks]
+        return [fut.result() for fut in futures]
+    except KeyboardInterrupt:
+        pool.shutdown(wait=True, cancel_futures=not helper.off('cancel-futures'))
+        raise
+    finally:
+        pool.shutdown(wait=True)
+
+
+def run_cancel(work, off_name):
+    """Task 1 raises Ctrl-C on a 1-thread pool while task 2 runs: is task 3 dropped or does it still start?"""
+    started, release = [], threading.Event()
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    def later(n):
+        started.append(n)
+        release.wait(10)
+
+    timer = threading.Timer(0.5, release.set)
+    timer.start()
+    try:
+        with switched(off_name):
+            try:
+                run_pool([interrupt, lambda: later(2), lambda: later(3)], 1)
+            except KeyboardInterrupt:
+                pass
+    finally:
+        release.set()
+        timer.cancel()
+    return 'dropped' if 3 not in started else 'drained'
 
 
 probe('top-folder', 'top-folder', '403 403', '200 200', run=run_top_folder)
@@ -271,22 +341,43 @@ probe('must-fail', 'must-fail', (1, ['cannot fail: the rule passed with break "f
 probe('src-hit', 'src-hit', (1, ['was not checked by code under src/'], []), (0, [], []),
       files=suite(case('t', 'fx-b', "if (isBroken('fx-b')) throw new Error('planted');")))
 probe('normal-again', 'normal-again', (1, ['normal run after the broken run failed'], []), (0, [], []),
-      files=suite(case('t', 'fx-b', "const n = (globalThis.__n = (globalThis.__n || 0) + 1); value('fx-b'); if (n >= 2) throw new Error('state leaked');")))
+      files=suite(case('t', 'fx-b', "const n = (globalThis.__n = (globalThis.__n || 0) + 1); if (value('fx-b')) throw new Error('planted'); "
+                       "if (n >= 3) throw new Error('state leaked');")))
+# Runs are N1, N2, B, N3: the 2nd call is the second normal run, the 4th the one after the break.
+probe('normal-twice', 'normal-twice', (1, ['second normal run failed: threw: second call'], []), (0, [], []),
+      files=suite(case('t', 'fx-b', "const n = (globalThis.__n = (globalThis.__n || 0) + 1); if (value('fx-b')) throw new Error('planted'); "
+                       "if (n === 2) throw new Error('second call');")))
 probe('plan-check', 'plan-check', 'harness error: result does not cover tests/b.test.js', 'judged exit 0', run=run_plan_check)
-probe('uncaught', 'uncaught', (1, ['unhandled rejection'], []), (0, [], []),
-      files=suite(case('t', 'fx-b', "Promise.reject(new Error('floating')); if (value('fx-b')) throw new Error('planted');")))
+probe('not-run', 'not-run', 'judged exit 1', 'judged exit 0', run=run_not_run)
+probe('serve-dirs', 'serve-dirs', '200 200 200 200 403 403 403', '200 403 403 200 200 403 403', run=run_serve_dirs)
+probe('cancel-futures', 'cancel-futures', 'dropped', 'drained', run=run_cancel)
+# Both listeners are proven: an error (queueMicrotask) and a rejection. Losing either one fails phase A.
+probe('uncaught', 'uncaught',
+      (1, ['uncaught error: Uncaught Error: floating-error', 'unhandled rejection: floating-rejection'], []), (0, [], []),
+      files=suite(case('t', 'fx-b', "queueMicrotask(() => { throw new Error('floating-error'); }); "
+                       "Promise.reject(new Error('floating-rejection')); if (value('fx-b')) throw new Error('planted');")))
 probe('settle', 'settle', (1, ['FAIL "A"', 'normal run failed: unhandled rejection'], []),
       (1, ['error between tests'], ['normal run failed: unhandled rejection']),
       files=suite(case('A', 'fx-a', "Promise.reject(new Error('floating-a')); if (value('fx-a')) throw new Error('planted');"),
                   case('B', 'fx-b', "if (value('fx-b')) throw new Error('planted');")))
 probe('late-window', 'late-window', (1, ['error after the last test'], []), (0, [], []),
       files=suite(case('last', 'fx-b', "const n = (globalThis.__n = (globalThis.__n || 0) + 1); if (value('fx-b')) throw new Error('planted'); "
-                       "if (n === 3) { const { port1, port2 } = new MessageChannel(); let left = 50; "
+                       "if (n === 4) { const { port1, port2 } = new MessageChannel(); let left = 50; "
                        "port1.onmessage = () => { if (--left > 0) port2.postMessage(0); else Promise.reject(new Error('late')); }; "
                        "port2.postMessage(0); }")))
-probe('timers', 'timers', (1, ['left 1 timer(s) pending'], []), (0, [], []),
-      files=suite(case('t', 'fx-b', "setTimeout(() => { throw new Error('too late'); }, 2000); if (value('fx-b')) throw new Error('planted');")))
-probe('fresh-ctx', 'fresh-ctx', (1, ['normal run failed: threw: expected 2, got 1'], []), (0, [], []),
+# One timeout, one interval and a self-rescheduling animation frame: all three kinds must be counted.
+probe('timers', 'timers', (1, ['normal run failed: left 3 timer(s) pending'], []), (0, [], []),
+      files=suite(case('t', 'fx-b', "setTimeout(() => { throw new Error('too late'); }, 2000); "
+                       "setInterval(() => { throw new Error('too late'); }, 2000); "
+                       "const loop = () => requestAnimationFrame(loop); loop(); if (value('fx-b')) throw new Error('planted');")))
+# A promise chain that outlives the rule creates its timer after the rule has settled.
+probe('timers-late', 'timers-late', (1, ['normal run failed: left 1 timer(s) pending'], []), (0, [], []),
+      files=suite(case('t', 'fx-b', "if (value('fx-b')) throw new Error('planted'); "
+                       "(async () => { for (let i = 0; i < 50; i++) await null; setTimeout(() => { throw new Error('late timer'); }, 3000); })();")))
+# With the freeze, A cannot even assign to ctx; without it B still gets a clean ctx per run, so A's text is the proof.
+probe('fresh-ctx', 'fresh-ctx',
+      (1, ['FAIL "A"', "threw: TypeError: Cannot assign to read only property 'eq'", 'normal run failed: threw: expected 2, got 1'], []),
+      (0, [], []),
       files=suite(case('A', 'fx-a', "if (value('fx-a')) throw new Error('planted'); ctx.eq = () => {};"),
                   case('B', 'fx-b', "if (value('fx-b')) throw new Error('planted'); ctx.eq(1, 2);")))
 FORGE = (
@@ -296,25 +387,39 @@ FORGE = (
     "await fetch('/result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ "
     "files: plan.files.map((path) => ({ path, error: null, tests: 1 })), late: [], stopped: null, ms: 1, "
     "tests: [{ file: plan.files[0], name: 'forged', break: 'fx-b', malformed: null, "
-    "runs: [run('normal', null, []), run('broken', 'x', hit), run('normal', null, [])] }] }) }); "
+    "runs: [run('normal', null, []), run('normal', null, []), run('broken', 'x', hit), run('normal', null, [])] }] }) }); "
     "throw new Error('after forging');")
 probe('token', 'token', (2, ['POST without the run token'], []), (0, [], []), files=suite(case('t', 'fx-b', FORGE)))
 BAD_TESTS = "export const tests = [{ name: 'x', break: 'fx-b', rule: async () => { throw new Error('would fail'); } }];\n"
-probe('misnamed', 'misnamed', (1, ['is not named *.test.js'], []), (0, [], []),
-      files={'tests/sub/x.js': BAD_TESTS, **suite(OK_CASE, path='tests/ok.test.js')})
+probe('misnamed', 'misnamed', (1, [('is not named *.test.js', 2), 'tests/sub/x.js exports', 'src/y.mjs exports'], []), (0, [], []),
+      files={'tests/sub/x.js': BAD_TESTS, 'src/y.mjs': BAD_TESTS, **suite(OK_CASE, path='tests/ok.test.js')})
+PLAIN_FAIL = case('plain failure', 'fx-b', "if (value('fx-b')) throw new Error('planted'); throw new Error('plain failure');")
+probe('discover-mjs', 'discover-mjs', (1, ['normal run failed: threw: plain failure'], []), (0, [], []),
+      files={**suite(PLAIN_FAIL, path='tests/m.test.mjs'), **suite(OK_CASE, path='tests/ok.test.js')})
+probe('src-tests', 'src-tests', (1, ['src/x.test.js: test files belong in tests/'], []), (0, [], []),
+      files={'src/x.test.js': 'export const tests = [];\n', **suite(OK_CASE, path='tests/ok.test.js')})
+probe('selftest-file', 'selftest-file', (1, ['was not checked by code under src/'], ['(self-test exemption)']),
+      (0, ['(self-test exemption)'], []),
+      files=suite(case('copy', 'selftest-near-accepts-all', "if (isBroken('selftest-near-accepts-all')) throw new Error('planted');"),
+                  path='tests/copy.test.js'))
 probe('empty-file', 'empty-file', (1, ['exports no tests'], []), (0, [], []),
       files={'tests/empty.test.js': 'export const tests = [];\n', **suite(OK_CASE, path='tests/ok.test.js')})
 BAD_BUFFER = "device.createBuffer({ size: 16, usage: 0 });"  # usage 0 is a validation error
+# A device the test makes and destroys itself, after an invalid call, leaves the live set before the run ends.
+DESTROY_OWN = ("if (value('fx-b')) throw new Error('planted'); const adapter = await navigator.gpu.requestAdapter(); "
+               "const d = await adapter.requestDevice(); d.createBuffer({ size: 16, usage: 0 }); d.destroy();")
 probe('gpu-scopes', 'gpu-scopes', (1, ['FAIL "A"', 'left 1 GPU error scope(s) open', 'GPU validation error', 'FAIL "B"'], []),
       (0, [], []),
       files=suite(case('A', 'fx-a', "const { device } = await ctx.gpu(); if (value('fx-a')) throw new Error('planted'); "
                       "device.pushErrorScope('validation'); " + BAD_BUFFER),
                   case('B', 'fx-b', "const { device } = await ctx.gpu(); if (value('fx-b')) throw new Error('planted'); " + BAD_BUFFER)))
-# In its 3rd call the rule makes the harness's last pop (the one that rejects) schedule an invalid buffer,
+probe('gpu-destroy', 'gpu-destroy', (1, ['normal run failed: GPU validation error'], []), (0, [], []),
+      files=suite(case('own', 'fx-b', DESTROY_OWN)))
+# In its 4th call (the run after the break) the rule makes the harness's last pop (the one that rejects) schedule an invalid buffer,
 # so the error is issued after the run's scopes are gone, however long the GPU takes to answer.
 probe('gpu-uncaptured', 'gpu-uncaptured', (1, ['GPU uncaptured error'], []), (0, [], []),
       files=suite(case('last', 'fx-b', "const { device } = await ctx.gpu(); const n = (globalThis.__n = (globalThis.__n || 0) + 1); "
-                       "if (value('fx-b')) throw new Error('planted'); if (n === 3) { const pop = device.popErrorScope.bind(device); "
+                       "if (value('fx-b')) throw new Error('planted'); if (n === 4) { const pop = device.popErrorScope.bind(device); "
                        "device.popErrorScope = () => pop().catch((e) => { const { port1, port2 } = new MessageChannel(); "
                        "port1.onmessage = () => { " + BAD_BUFFER + " }; port2.postMessage(0); throw e; }); }")))
 probe('device-lost', 'device-lost', (1, ['GPU device lost'], []), (0, [], []),
@@ -334,8 +439,50 @@ CORE_DECOYS = '\n'.join([
     "export const ok = [a, b, c, d, e, f, g, h];",
     "export const bad = document.title;",
 ]) + '\n'
-probe('core-names', 'core-names', (1, ['FAIL core boundary: src/core/bad.js:12 uses `document`', ('core boundary', 1)], []), (0, [], []),
-      files={'src/core/bad.js': CORE_DECOYS, **suite(OK_CASE, path='tests/ok.test.js')})
+# One real use of every name added in the last round, one per line, and decoys of the same names after a dot.
+CORE_NEW = [  # (expression, the name the helper must report)
+    ('File', 'File'), ('FileReader', 'FileReader'), ('FileSystemHandle', 'FileSystemHandle'), ('HTMLElement', 'HTMLElement'),
+    ('DOMParser', 'DOMParser'), ('URL.createObjectURL', 'URL'), ('sessionStorage', 'sessionStorage'),
+    ('addEventListener', 'addEventListener'), ('removeEventListener', 'removeEventListener'),
+    ('devicePixelRatio', 'devicePixelRatio'), ('innerWidth', 'innerWidth'), ('innerHeight', 'innerHeight'),
+    ('matchMedia', 'matchMedia'), ('requestIdleCallback', 'requestIdleCallback'), ('WebSocket', 'WebSocket'),
+    ('Request', 'Request'), ('EventSource', 'EventSource'), ('caches', 'caches'), ('alert', 'alert'),
+    ('confirm', 'confirm'), ('prompt', 'prompt'), ('ImageBitmap', 'ImageBitmap'), ('this.document', 'document'),
+    ("Function('return this')", 'Function'),
+]
+CORE_MORE = '\n'.join(['export const d1 = Function.prototype, d2 = obj.URL, d3 = this.name;']
+                      + [f'export const v{i} = {expr};' for i, (expr, _) in enumerate(CORE_NEW)]) + '\n'
+# The tokenizer must not take `i++ / 2; ... /` or `if (k) /'/` for the start of a regex or string (code would hide),
+# and must still take `while (k) /document/` for a regex and `(1 + 2) / 3 / 4` for divisions.
+CORE_TOK = '\n'.join([
+    "let i = 0, k = 1, a = 'x';",
+    "export const t1 = i++ / 2; export const t2 = document.title / 3;",
+    "if (k) /'/.test(a); export const t3 = window.name; export const t4 = 'x';",
+    "export const t5 = i-- / 2; export const t6 = navigator.gpu / 3;",
+    "while (k) /document/.test(a); for (;;) /fetch/g.test(a);",
+    "export const t7 = (1 + 2) / 3 / 4, t8 = a / 2 / 3;",
+]) + '\n'
+CORE_EXPECT = (['FAIL core boundary: src/core/bad.js:12 uses `document`']
+               + [f'src/core/more.js:{i + 2} uses `{name}`' for i, (_, name) in enumerate(CORE_NEW)]
+               + ['src/core/tok.js:2 uses `document`', 'src/core/tok.js:3 uses `window`', 'src/core/tok.js:4 uses `navigator`',
+                  ('core boundary', 1 + len(CORE_NEW) + 3)])
+probe('core-names', 'core-names', (1, CORE_EXPECT, []), (0, [], []),
+      files={'src/core/bad.js': CORE_DECOYS, 'src/core/more.js': CORE_MORE, 'src/core/tok.js': CORE_TOK,
+             **suite(OK_CASE, path='tests/ok.test.js')})
+probe('core-mjs', 'core-mjs', (1, ['src/core/m.mjs:1 uses `document`'], []), (0, [], []),
+      files={'src/core/m.mjs': 'export const bad = document.title;\n', **suite(OK_CASE, path='tests/ok.test.js')})
+# The page may fetch only from its own origin. 127.0.0.1:9 is another origin, so a policy violation event is
+# the proof (no real network is touched). Without the policy the rule's own assertion fails.
+CSP_RULE = ("if (value('fx-b')) throw new Error('planted'); let blocked = false; "
+            "const seen = () => { blocked = true; }; document.addEventListener('securitypolicyviolation', seen); "
+            "try { await fetch('http://127.0.0.1:9/x'); } catch { } "
+            "await new Promise((resolve) => setTimeout(resolve, 50)); "
+            "document.removeEventListener('securitypolicyviolation', seen); "
+            "ctx.assert(blocked, 'CSP did not block a request to another origin');")
+probe('csp', 'csp', (0, [], []), (1, ['normal run failed: threw: CSP did not block a request to another origin'], []),
+      files=suite(case('t', 'fx-b', CSP_RULE)))
+# A leaked switch must never give exit 0: the real exit code is 2 even for a suite that passes.
+probe('selfcheck-exit', 'selfcheck-exit', (0, [], []), (0, [], [], 0), files=FIXTURES['pass'])
 probe('core-imports', 'core-imports', (1, ['imports ../platform/b.js (outside src/core/)'], []), (0, [], []),
       files={'src/core/a.js': "import { x } from '../platform/b.js';\nexport const y = x;\n", **suite(OK_CASE, path='tests/ok.test.js')})
 probe('hang', None, (2, ['timed out after 1000 ms in the normal run', '"hang-rule"'], ['second-test']),
@@ -371,7 +518,7 @@ _WOULD = re.compile(r'selfcheck mode: would exit (\d)')
 
 
 def run_helper(work, pr, off_name, phase):
-    """Run `helper.py test` on the probe's root in its own job. Returns (exit or None, text)."""
+    """Run `helper.py test` on the probe's root in its own job. Returns (would-exit or None, text, real exit or None)."""
     root = assemble(work, pr.id, phase, pr.files)
     env = dict(BASE_ENV, **{helper.ROOT_VAR: root})
     if off_name:
@@ -385,19 +532,23 @@ def run_helper(work, pr, off_name, phase):
         except subprocess.TimeoutExpired:
             job.terminate()
             out, _ = proc.communicate()
-            return None, out.decode('utf-8', 'replace') + f'\n(probe timed out after {PROBE_TIMEOUT_S} s)'
+            return None, out.decode('utf-8', 'replace') + f'\n(probe timed out after {PROBE_TIMEOUT_S} s)', None
         text = out.decode('utf-8', 'replace')
         found = _WOULD.findall(text)
-        return (int(found[-1]) if found else None), text
+        return (int(found[-1]) if found else None), text, proc.returncode
     finally:
         job.close()
 
 
 def check_browser(result, expect):
-    code, text = result
-    want, must, must_not = expect
+    """expect = (would exit, [text that must appear], [text that must not], real exit code (default 2))."""
+    code, text, real = result
+    want, must, must_not = expect[:3]
+    want_real = expect[3] if len(expect) > 3 else 2
     if code != want:
         return f'exit {code}, wanted {want}'
+    if real != want_real:
+        return f'real exit code {real}, wanted {want_real}'
     for m in must:  # text, or (text, exact count)
         want_text, want_count = m if isinstance(m, tuple) else (m, None)
         found = text.count(want_text)
@@ -420,7 +571,8 @@ def judge_probe(work, pr, phase_b_wanted):
     if rep['a'] is None and pr.switch and phase_b_wanted:
         if pr.browser:
             on_text = pr.on[1]
-            exp = (pr.off[0], pr.off[1], list(pr.off[2]) + [m for m in on_text if isinstance(m, str) and m not in pr.off[1]])
+            exp = (pr.off[0], pr.off[1], list(pr.off[2]) + [m for m in on_text if isinstance(m, str) and m not in pr.off[1]]) \
+                + tuple(pr.off[3:])
             rep['b'] = check_browser(run_helper(work, pr, pr.switch, 'B'), exp)
         else:
             got = pr.run(work, pr.switch)
@@ -448,9 +600,7 @@ def main(argv=None):
         # In-process probes first, one at a time: they set the environment switch around a call.
         for pr in (p for p in probes if not p.browser):
             reports.append(judge_probe(work, pr, True))
-        with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
-            futures = [pool.submit(judge_probe, work, pr, True) for pr in probes if pr.browser]
-            reports += [f.result() for f in futures]
+        reports += run_pool([lambda pr=pr: judge_probe(work, pr, True) for pr in probes if pr.browser], PARALLEL)
     except KeyboardInterrupt:
         say('HARNESS ERROR: interrupted')
         return helper.EXIT_ERROR

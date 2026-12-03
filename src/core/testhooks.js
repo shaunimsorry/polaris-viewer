@@ -16,7 +16,7 @@
 //
 // A test names one "break": a deliberate defect that production code can
 // introduce at a marked place by asking `isBroken('<name>')`. The test runner
-// runs every rule three times: normally, with its break on, and normally again.
+// runs every rule four times: normally, normally again, with its break on, and normally again.
 //
 // This module is inert in the viewer: nothing there calls `_beginRun`, so
 // `isBroken` is a cheap `false`. Only tests/runner.js calls `_beginRun` and
@@ -39,11 +39,9 @@ export function isBroken(name) {
   if (active === null || name !== active) return false;
   // Line 0 is "Error", line 1 is this function, line 2 is whoever called it.
   const line = String(new Error().stack).split('\n')[2] || '';
-  const m = /(https?:\/\/[^\s)]+?):\d+:\d+\)?\s*$/.exec(line);
-  let from = null;
-  if (m) {
-    try { from = new URL(m[1]).pathname; } catch { from = null; }
-  }
+  // The URL path of the caller: the part after `http://host:port`, without query or fragment.
+  const m = /https?:\/\/[^/\s)]+(\/[^\s)?#]*)(?:[?#][^\s)]*?)?:\d+:\d+\)?\s*$/.exec(line);
+  const from = m ? m[1] : null;
   hits.set(`${name}|${from}`, { name, from });
   return true;
 }

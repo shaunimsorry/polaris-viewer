@@ -18,7 +18,12 @@ Windows only. Python standard library only. Always run it isolated:
 
     python -I tools/helper.py test [--filter TEXT] [--timeout S] [--run-timeout S]
                                    [--chrome PATH] [--keep-open]
+    python -I tools/helper.py serve [--file PATH.glb] [--port N] [--no-open]
     python -I tools/selfcheck.py [--only ID[,ID...]]
+
+`serve` is for the owner: it serves index.html, stats.html and src/ of the repository on
+127.0.0.1, maps --file to the one URL /file, opens the default browser on the viewer and
+runs until Ctrl-C. It starts no browser of its own and no other process.
 
 `test` checks the code under src/core/ for browser services, serves the allow-listed
 folders of the repository (src/, tests/) on 127.0.0.1 (random port), starts Chrome
@@ -62,6 +67,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -72,7 +78,9 @@ EXIT_OK, EXIT_FAIL, EXIT_ERROR = 0, 1, 2
 DEFAULT_TIMEOUT_S = 300.0
 DEFAULT_RUN_TIMEOUT_S = 10.0
 
-ALLOW_DIRS = ('src', 'tests')  # the only folders served
+ALLOW_DIRS = ('src', 'tests')  # the only folders served by `test`
+SERVE_DIRS = ('src',)  # the only folder served by `serve`, besides the viewer pages below
+SERVE_FILES = ('index.html', 'stats.html')  # the only files served from the root by `serve`
 
 MIME = {
     '.html': 'text/html; charset=utf-8',
@@ -136,6 +144,18 @@ SWITCHES = {
     'sweep-owner': 'a folder owned by a live job is kept',
     'core-names': 'src/core/ uses no browser service',
     'core-imports': 'src/core/ imports only from src/core/',
+    'gpu-destroy': 'GPU error scopes are popped before a device is destroyed (page)',
+    'selftest-file': 'a self-test exemption belongs to one file and one break name',
+    'normal-twice': 'a second normal run must be clean before the broken run',
+    'timers-late': 'timers are cancelled at the very end of a run (page)',
+    'discover-mjs': '*.test.mjs files are test files',
+    'src-tests': 'a test file under src/ fails the run',
+    'core-mjs': 'src/core/*.mjs files are scanned for browser services',
+    'csp': 'runner.html allows no network beyond the helper origin',
+    'selfcheck-exit': 'selfcheck mode never exits 0',
+    'cancel-futures': 'Ctrl-C in selfcheck starts no queued probe (selfcheck.py)',
+    'not-run': 'a test that did not run, without --filter, fails the run',
+    'serve-dirs': '`serve` serves only index.html, stats.html and src/',
 }
 
 
@@ -377,23 +397,35 @@ def sweep(directory=None):
 # device names (whose real path is outside).
 
 _BAD_CHARS = re.compile(r'[\x00-\x1f\\:]')
+_CSP_META = re.compile(rb'<meta http-equiv="Content-Security-Policy"[^>]*>')
 
 
 def _nc(path):
     return os.path.normcase(path)
 
 
-def resolve_static(root, allow_dirs, url_path):
-    """Map a URL path to a real file. Returns (status, path): 200, 403 (refused), 404."""
+def resolve_static(root, allow_dirs, url_path, allow_files=()):
+    """Map a URL path to a real file. Returns (status, path): 200, 403 (refused), 404.
+
+    allow_files: names of single files that may be served from the root itself (`serve` only).
+    """
     path = urllib.parse.unquote(url_path)
     if not path.startswith('/'):
         return 403, None
     parts = path.split('/')[1:]
     if not parts or any(p in ('', '.', '..') or _BAD_CHARS.search(p) for p in parts):
         return 403, None
+    root = os.path.realpath(root)
+    if len(parts) == 1 and parts[0].lower() in allow_files:
+        try:
+            target = os.path.realpath(os.path.join(root, parts[0]))
+        except (OSError, ValueError):
+            return 403, None
+        if _nc(os.path.dirname(target)) != _nc(root):  # a link to somewhere else
+            return 403, None
+        return (200, target) if os.path.isfile(target) else (404, None)
     if parts[0].lower() not in allow_dirs and not off('top-folder'):
         return 403, None
-    root = os.path.realpath(root)
     try:
         base = os.path.realpath(os.path.join(root, parts[0]))
         joined = os.path.join(root, *parts)
@@ -407,7 +439,7 @@ def resolve_static(root, allow_dirs, url_path):
 
 # ---------------------------------------------------------------- static server
 
-def _make_handler(root, posts, gets, file_map, allow_dirs):
+def _make_handler(root, posts, gets, file_map, allow_dirs, allow_files):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -431,10 +463,15 @@ def _make_handler(root, posts, gets, file_map, allow_dirs):
                 return self._send(200, gets[url_path](), 'application/json', send_body=send_body)
             target = file_map.get(url_path)
             if target is None:
-                status, target = resolve_static(root, allow_dirs, url_path)
+                status, target = resolve_static(root, allow_dirs, url_path, allow_files)
                 if status != 200:
                     return self._send(status, b'refused' if status == 403 else b'not found', send_body=send_body)
+            elif not os.path.isfile(target):
+                return self._send(404, b'not found', send_body=send_body)
             ctype = MIME.get(os.path.splitext(target)[1].lower(), 'application/octet-stream')
+            if off('csp') and os.path.basename(target) == 'runner.html':  # selfcheck only: the page without its policy
+                with open(target, 'rb') as page:
+                    return self._send(200, _CSP_META.sub(b'', page.read()), ctype, send_body=send_body)
             size = os.path.getsize(target)
             start, end, code = 0, size - 1, 200
             rng = self.headers.get('Range')
@@ -510,16 +547,17 @@ class _Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def serve_root(root=ROOT, posts=None, gets=None, file_map=None, allow_dirs=ALLOW_DIRS):
-    """Start the allow-listed static server on 127.0.0.1, random free port, in a thread.
+def serve_root(root=ROOT, posts=None, gets=None, file_map=None, allow_dirs=ALLOW_DIRS, allow_files=(), port=0):
+    """Start the allow-listed static server on 127.0.0.1 (a random free port unless `port`), in a thread.
 
     posts: {'/path': fn(body: bytes, query: dict, headers) -> (status, reply_bytes)}
     gets: {'/path': fn() -> bytes}, answered as JSON before anything else
     file_map: {'/path': local file}, one explicit file at one exact URL (GET, HEAD, Range)
+    allow_files: single files that may be served from the root itself (names, lower case)
     Returns (server, port). Stop with server.shutdown(); server.server_close().
     """
-    handler = _make_handler(root, posts or {}, gets or {}, dict(file_map or {}), tuple(allow_dirs))
-    server = _Server(('127.0.0.1', 0), handler)
+    handler = _make_handler(root, posts or {}, gets or {}, dict(file_map or {}), tuple(allow_dirs), tuple(allow_files))
+    server = _Server(('127.0.0.1', port), handler)
     threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
     return server, server.server_address[1]
 
@@ -601,6 +639,8 @@ def tokens(text):
     out = []
     stack = []           # 'b' for a `{`, 't' for the `${` of a template literal
     pos, line, in_template = 0, 1, False
+    parens = []          # for each open `(`: True when it follows if / while / for / with
+    paren_regex_ok = False  # the last `)` closed such a paren: a `/` after it starts a regex
     while pos < len(text):
         if in_template:
             m = _TEMPLATE.search(text, pos)
@@ -625,8 +665,12 @@ def tokens(text):
             line += tok.count('\n')
         elif kind == 'slash':
             prev = out[-1] if out else None
-            regex_ok = prev is None or (prev[0] == 'p' and prev[1] in _REGEX_AFTER) \
-                or (prev[0] == 'id' and prev[1] in _REGEX_KEYWORDS)
+            prev2 = out[-2] if len(out) > 1 else None
+            postfix = prev is not None and prev2 is not None and prev[0] == prev2[0] == 'p' \
+                and prev[1] == prev2[1] and prev[1] in '+-'  # `i++ / 2`: division
+            regex_ok = not postfix and (prev is None or (prev[0] == 'p' and (prev[1] in _REGEX_AFTER
+                                                                             or (prev[1] == ')' and paren_regex_ok)))
+                                        or (prev[0] == 'id' and prev[1] in _REGEX_KEYWORDS))
             rm = _REGEX.match(text, start) if regex_ok else None
             if rm:
                 pos = rm.end()
@@ -647,26 +691,37 @@ def tokens(text):
             out.append(('str', tok[1:-1], line))
             line += tok.count('\n')
         else:
+            if kind == 'p' and tok == '(':
+                parens.append(bool(out) and out[-1][0] == 'id' and out[-1][1] in ('if', 'while', 'for', 'with'))
+            elif kind == 'p' and tok == ')':
+                paren_regex_ok = parens.pop() if parens else False
             out.append((kind, tok, line))
     return out
 
 
 # Browser services that code under src/core/ must not use. WebGPU flag constants
 # (GPUBufferUsage, GPUTextureUsage, GPUMapMode, GPUShaderStage, GPUColorWrite) are allowed.
+# `File*` (File, FileReader, FileSystem...), `HTML*` and `DOM*` are forbidden as prefixes.
+# `Function(` is forbidden too (it reaches the global object). A name right after `.` is
+# a property, not a global, and is not counted, except `this.<name>` for _THIS_GLOBALS.
 _FORBIDDEN = frozenset(
-    'document window navigator File Blob fetch Response localStorage indexedDB OffscreenCanvas '
-    'createImageBitmap Worker location globalThis self XMLHttpRequest Image ImageData ImageDecoder '
-    'requestAnimationFrame'.split())
-_FORBIDDEN_PREFIXES = ('FileSystem', 'HTML', 'DOM')
+    'document window navigator Blob fetch Response Request URL localStorage sessionStorage indexedDB '
+    'OffscreenCanvas createImageBitmap ImageBitmap Worker WebSocket EventSource location globalThis self '
+    'XMLHttpRequest Image ImageData ImageDecoder requestAnimationFrame requestIdleCallback '
+    'addEventListener removeEventListener devicePixelRatio innerWidth innerHeight matchMedia caches '
+    'alert confirm prompt'.split())
+_FORBIDDEN_PREFIXES = ('File', 'HTML', 'DOM')
+_THIS_GLOBALS = frozenset('document window navigator location fetch localStorage sessionStorage indexedDB'.split())
 
 
-def _source_files(folder):
-    """Every .js file under `folder` (real directories only), sorted, as (posix path, absolute path)."""
+def _source_files(folder, mjs=True):
+    """Every .js (and, with `mjs`, .mjs) file under `folder` (real directories only), sorted absolute paths."""
+    exts = ('.js', '.mjs') if mjs else ('.js',)
     found = []
     for base, dirs, names in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(base, d)) and not os.path.isjunction(os.path.join(base, d)))
         for n in names:
-            if n.lower().endswith('.js'):
+            if n.lower().endswith(exts):
                 found.append(os.path.join(base, n))
     return sorted(found)
 
@@ -679,19 +734,25 @@ def _read(path):
 def core_problems(root):
     """Lines like `src/core/x.js:12 uses `document`` for every boundary problem under src/core/."""
     problems = []
-    for path in _source_files(os.path.join(root, 'src', 'core')):
+    for path in _source_files(os.path.join(root, 'src', 'core'), mjs=not off('core-mjs')):
         rel = os.path.relpath(path, root).replace(os.sep, '/')
         toks = tokens(_read(path))
         for i, (kind, text, line) in enumerate(toks):
             if kind != 'id':
                 continue
             prev = toks[i - 1][1] if i else ''
+            prev2 = toks[i - 2][1] if i > 1 else ''
             nxt = toks[i + 1][1] if i + 1 < len(toks) else ''
-            if prev in ('.', '?.'):
-                continue
-            if (text in _FORBIDDEN or text.startswith(_FORBIDDEN_PREFIXES)) and not (prev in ('{', ',') and nxt == ':') \
-                    and not off('core-names'):
+            after_dot = prev in ('.', '?.')
+            if after_dot:
+                hit = prev2 == 'this' and text in _THIS_GLOBALS
+            else:
+                hit = (text in _FORBIDDEN or text.startswith(_FORBIDDEN_PREFIXES) or (text == 'Function' and nxt == '(')) \
+                    and not (prev in ('{', ',') and nxt == ':')
+            if hit and not off('core-names'):
                 problems.append(f'{rel}:{line} uses `{text}`')
+            if after_dot:
+                continue
             spec = None
             if text == 'from' and toks[i + 1:i + 2] and toks[i + 1][0] == 'str':
                 spec = toks[i + 1][1]
@@ -725,15 +786,24 @@ def _exports_tests(toks):
     return False
 
 
+_TEST_NAME = re.compile(r'\.test\.m?js$', re.I)
+
+
 def discover(root):
-    """(test files, problems): tests/**/*.test.js as posix paths, and misnamed test files."""
+    """(test files, problems): tests/**/*.test.js and *.test.mjs as posix paths, test files that
+    sit under src/, and misnamed test files (anywhere under tests/ or src/)."""
     files, problems = [], []
-    for path in _source_files(os.path.join(root, 'tests')):
-        rel = os.path.relpath(path, root).replace(os.sep, '/')
-        if rel.lower().endswith('.test.js'):
-            files.append(rel)
-        elif not off('misnamed') and _exports_tests(tokens(_read(path))):
-            problems.append(f'FAIL {rel} exports `tests` but is not named *.test.js')
+    mjs = not off('discover-mjs')
+    for top in ('tests', 'src'):
+        for path in _source_files(os.path.join(root, top), mjs):
+            rel = os.path.relpath(path, root).replace(os.sep, '/')
+            if _TEST_NAME.search(rel):
+                if top == 'tests':
+                    files.append(rel)
+                elif not off('src-tests'):
+                    problems.append(f'FAIL {rel}: test files belong in tests/')
+            elif not off('misnamed') and _exports_tests(tokens(_read(path))):
+                problems.append(f'FAIL {rel} exports `tests` but is not named *.test.js')
     return sorted(files), problems
 
 
@@ -744,11 +814,18 @@ def discover(root):
 LATE_MS = 250
 
 # Tests whose break is hit from outside src/, because the code under test is not product code
-# (the runner's own ctx.near; the browser's WebGPU). Adding an entry is a reviewed change here.
+# (the runner's own ctx.near; the browser's WebGPU). The key is (test file, break name), so a
+# copy of such a test in another file gets no exemption. Adding an entry is a reviewed change here.
 SELFTEST_BREAKS = {
-    'selftest-near-accepts-all': 'ctx.near lives in tests/runner.js',
-    'selftest-wrong-clear-colour': 'the code under test is the browser WebGPU',
+    ('tests/selftest.test.js', 'selftest-near-accepts-all'): 'ctx.near lives in tests/runner.js',
+    ('tests/selftest.test.js', 'selftest-wrong-clear-colour'): 'the code under test is the browser WebGPU',
 }
+
+
+def is_exempt(file, brk):
+    if (file, brk) in SELFTEST_BREAKS:
+        return True
+    return off('selftest-file') and any(b == brk for _, b in SELFTEST_BREAKS)
 
 
 def check_shape(result):
@@ -824,20 +901,23 @@ def judge_test(t, run_timeout_ms):
     for r in runs:
         if r['timedOut']:
             return 'ERROR', f"timed out after {run_timeout_ms} ms in the {r['kind']} run"
-    if len(runs) != 3 or [r['kind'] for r in runs] != ['normal', 'broken', 'normal']:
-        raise HarnessError(f'malformed result: "{t["name"][:60]}" did not run normal, broken, normal')
-    n1, b, n2 = runs
+    if len(runs) != 4 or [r['kind'] for r in runs] != ['normal', 'normal', 'broken', 'normal']:
+        raise HarnessError(f'malformed result: "{t["name"][:60]}" did not run normal, normal, broken, normal')
+    n1, n2, b, n3 = runs
     brk = t['break']
     why = first_problem(n1)
     if why:
         return 'FAIL', 'normal run failed: ' + why
+    why = first_problem(n2)
+    if why and not off('normal-twice'):
+        return 'FAIL', 'second normal run failed: ' + why
     if first_problem(b) is None and not off('must-fail'):
         return 'FAIL', f'cannot fail: the rule passed with break "{brk}" on'
-    if not _checked_from_src(b, brk) and brk not in SELFTEST_BREAKS and not off('src-hit'):
+    if not _checked_from_src(b, brk) and not is_exempt(t['file'], brk) and not off('src-hit'):
         paths = sorted({h['from'] or '?' for h in b['hits'] if h['name'] == brk})
         return 'FAIL', f'break "{brk}" was not checked by code under src/ (' + (
             'checked from: ' + ', '.join(paths) if paths else 'never checked') + ')'
-    why = first_problem(n2)
+    why = first_problem(n3)
     if why and not off('normal-again'):
         return 'FAIL', 'normal run after the broken run failed: ' + why
     return 'PASS', None
@@ -872,11 +952,13 @@ def judge(plan, result):
             seen.add(t['name'])
             status, reason = judge_test(t, plan['runTimeoutMs'])
         rows.append({'name': t['name'], 'status': status, 'reason': reason, 'ms': ms,
-                     'exempt': t['break'] in SELFTEST_BREAKS})
+                     'exempt': is_exempt(t['file'], t['break'])})
     for e in result['late']:
         failures.append('error ' + ('between tests' if e['when'] == 'between' else 'after the last test') + ': ' + e['msg'])
     counts = {s: sum(1 for r in rows if r['status'] == s) for s in ('PASS', 'FAIL', 'ERROR')}
     not_run = max(0, sum(f['tests'] for f in result['files']) - len(rows))
+    if not_run and not plan.get('filter') and not result['stopped'] and not off('not-run'):
+        failures.append(f'{not_run} test(s) did not run')
     if counts['ERROR'] or result['stopped'] or not rows:
         code = EXIT_ERROR
     else:
@@ -1006,6 +1088,52 @@ def cmd_test(args):
     return EXIT_ERROR if v['exit'] == EXIT_ERROR else (EXIT_FAIL if problems or v['exit'] == EXIT_FAIL else EXIT_OK)
 
 
+# ------------------------------------------------------------------- `serve`
+
+def serve_policy():
+    """(allow_dirs, allow_files) of `serve`. Switched off, it falls back to the folders of `test`."""
+    return (ALLOW_DIRS, ()) if off('serve-dirs') else (SERVE_DIRS, SERVE_FILES)
+
+
+def start_serve(root, file_path=None, port=0):
+    """The owner's server: index.html at `/`, `file_path` at `/file`. Returns (server, port)."""
+    dirs, files = serve_policy()
+    file_map = {'/': os.path.join(str(root), 'index.html')}
+    if file_path:
+        file_map['/file'] = file_path
+    return serve_root(str(root), file_map=file_map, allow_dirs=dirs, allow_files=files, port=port)
+
+
+def cmd_serve(args):
+    root = repo_root()
+    file_path = None
+    if args.file:
+        file_path = os.path.realpath(args.file)
+        if not os.path.isfile(file_path):
+            raise HarnessError(f'--file is not a regular file: {args.file}')
+    if not (root / 'index.html').is_file():
+        warn('index.html does not exist yet: the viewer is not built')
+    try:
+        server, port = start_serve(root, file_path, args.port)
+    except OSError as e:
+        raise HarnessError(f'could not listen on 127.0.0.1:{args.port}: {e}')
+    url = f'http://127.0.0.1:{port}/' + ('?file=/file' if file_path else '')
+    try:
+        say(f'Polaris viewer: {url}')
+        say('Press Ctrl-C to stop.')
+        if not args.no_open and not webbrowser.open(url):
+            warn('could not open a browser; open the address above yourself')
+        while True:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        say('stopped')
+    finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        server.shutdown()
+        server.server_close()
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------------- main
 
 def _build_parser():
@@ -1022,6 +1150,13 @@ def _build_parser():
     p.add_argument('--keep-open', action='store_true',
                    help='open a visible Chrome window and leave it up after the run, until it is closed')
     p.set_defaults(func=cmd_test)
+
+    p = sub.add_parser('serve', help='serve the viewer and open it in the default browser (for the owner)')
+    p.add_argument('--file', default=None, help='a .glb file to serve at /file; the viewer opens it')
+    p.add_argument('--port', type=int, default=0, choices=range(0, 65536), metavar='N',
+                   help='port on 127.0.0.1 (default: a random free port)')
+    p.add_argument('--no-open', action='store_true', help='print the address but do not open a browser')
+    p.set_defaults(func=cmd_serve)
 
     return parser
 
@@ -1043,7 +1178,7 @@ def main(argv=None):
         say(f'HARNESS ERROR: {type(e).__name__}: {e}')
     if selfcheck_mode():
         say(f'selfcheck mode: would exit {code}')
-        return EXIT_ERROR
+        return code if off('selfcheck-exit') else EXIT_ERROR
     return code
 
 

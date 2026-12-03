@@ -18,15 +18,17 @@
 //
 // A test is `{ name, break: '<break name>', rule: async (ctx) => { ... } }` in a file
 // tests/**/*.test.js that exports `tests`. A failing assertion throws. Every test runs
-// three times, each with a fresh frozen `ctx`: normal, broken (the planted break on,
-// see src/core/testhooks.js) and normal again. For each run the runner records: what
+// four times, each with a fresh frozen `ctx`: normal, normal, broken (the planted break
+// on, see src/core/testhooks.js) and normal again. The second normal run takes the blame
+// for a late error of the first, so such an error cannot pass for "the break worked".
+// For each run the runner records: what
 // the rule threw, uncaught errors and unhandled rejections, GPU errors, GPU error
 // scopes left open or popped, a lost GPU device, timers left pending, and every
 // `isBroken` answer (with the file that asked).
 //
-// Late errors: a run closes only after its timers are cancelled, the GPU is flushed
-// and 2 event-loop turns have passed. An error is charged to whatever is open when it
-// arrives: a run, "between tests", or the fixed window after the last test.
+// Late errors: a run closes only after the GPU is flushed, 2 event-loop turns have passed
+// and its timers are counted and cancelled. An error is charged to whatever is open when
+// it arrives: a run, "between tests", or the fixed window after the last test.
 //
 // A rule that times out, a missing GPU or a switch the page does not know are HARNESS
 // problems: they are reported as such, and a timeout stops the suite.
@@ -134,7 +136,7 @@ function installTimers() {
   }
 }
 
-/** Count and cancel the timers a run left behind. */
+/** Count and cancel the timers a run left behind. Runs at the very end of a run (see doRun). */
 function endTimers(run) {
   run.timers = pendingTimers.size;
   for (const cancel of pendingTimers.values()) cancel();
@@ -155,6 +157,7 @@ const liveDevices = new Set();
 const lostNoted = new WeakSet();
 let sharedGpu = null;
 let sharedDevice = null;
+const destroyPops = []; // pops started by destroy() for the open run: promises of settled results
 
 function errorKind(err) {
   if (typeof GPUValidationError !== 'undefined' && err instanceof GPUValidationError) return 'validation';
@@ -197,10 +200,19 @@ function installGpu() {
     instrument(device);
     return device;
   };
+  // A device that is destroyed inside a run leaves liveDevices before the run ends, so gpuEnd would
+  // never pop its scopes and its GPU errors would be lost. destroy() therefore starts every pop first
+  // (they are ordered before the destroy on the device); gpuEnd collects the answers. The extra pops
+  // beyond the stack reject, which is how the number of open scopes is counted.
   // device.lost resolves some turns after destroy(); note it at once so the run is charged for sure.
   const destroy = GPUDevice.prototype.destroy;
   GPUDevice.prototype.destroy = function () {
-    if (liveDevices.has(this)) noteLost(this, 'destroyed', 'destroy() was called');
+    if (liveDevices.has(this)) {
+      if (current && !off('gpu-scopes') && !off('gpu-destroy')) {
+        destroyPops.push(Promise.allSettled(Array.from({ length: MAX_POPS }, () => this.popErrorScope())));
+      }
+      noteLost(this, 'destroyed', 'destroy() was called');
+    }
     return destroy.call(this);
   };
 }
@@ -237,6 +249,15 @@ async function flush(device) {
 }
 
 async function gpuEnd(run) {
+  for (const pops of destroyPops.splice(0)) { // devices destroyed during the run (see installGpu)
+    let popped = 0;
+    for (const settled of await pops) {
+      if (settled.status !== 'fulfilled') continue;
+      popped++;
+      if (settled.value) run.gpu.push(`GPU ${errorKind(settled.value)} error: ${settled.value.message}`.slice(0, 500));
+    }
+    run.scopes += popped - SCOPES.length;
+  }
   for (const device of [...liveDevices]) {
     if (!(await flush(device)) || off('gpu-scopes')) continue;
     let popped = 0;
@@ -309,7 +330,7 @@ async function doRun(test, kind, brk) {
     else if (e instanceof HarnessError) run.harness = e.message;
     else run.threw = describeError(e);
   }
-  endTimers(run);
+  if (off('timers-late')) endTimers(run); // selfcheck only: the old place, before the GPU flush and the settle
   if (!run.timedOut) {
     await gpuEnd(run);
     if (!off('settle')) {
@@ -317,6 +338,7 @@ async function doRun(test, kind, brk) {
       await turn();
     }
   }
+  if (!off('timers-late')) endTimers(run); // last: a timer made while the run closed is counted and cancelled too
   run.hits = _endRun();
   current = null;
   run.ms = performance.now() - t0;
@@ -403,7 +425,7 @@ export async function main() {
     entries.push(entry);
     if (malformed) continue;
     await post('/progress', { name });
-    for (const [kind, brk] of [['normal', null], ['broken', entry.break], ['normal', null]]) {
+    for (const [kind, brk] of [['normal', null], ['normal', null], ['broken', entry.break], ['normal', null]]) {
       const run = await doRun(test, kind, brk);
       entry.runs.push(run);
       if (run.timedOut) {
