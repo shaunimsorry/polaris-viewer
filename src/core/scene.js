@@ -1,0 +1,472 @@
+// Copyright 2026 Shaun Ansari
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// The scene core: slot tables, the geometry pool and the loading of a model into them.
+// A file is applied as "a diff against an empty scene": it allocates slots and pool ranges,
+// fills the tables on the CPU, writes them once, and runs the cluster bounds pass. The same
+// tables take later edits (free lists and range allocators) but only show/hide is exposed
+// in stage 1.
+//
+// GPU layout (draw-design section 9): geometry pool pages and the tables nodes, prims, items,
+// materials, clusters and work, bound read-only in group 0 for the vertex stage, and as a
+// second group for the cull pass. The GLB's BIN goes into the pool as it is; only what the
+// GPU cannot read in place is converted on the CPU (8-bit indices, triangle strips and fans,
+// unaligned, sparse or non-float data).
+
+import { GeometryPool } from './pool.js';
+import { SlotTable } from './tables.js';
+import { buildGraph, coreBox, totals } from './scenegraph.js';
+import { fileCameras } from './camera.js';
+import { readAccessor, readAccessorFloat } from './gltf.js';
+import { ClusterBounds, CLUSTER_TRIANGLES, clusterCount } from './clusters.js';
+export { section, poolSection, composeShader } from './shadertext.js';
+import { isBroken } from './testhooks.js';
+
+export const NODE_FLAG = { VISIBLE: 1, MIRRORED: 2, SELECTED: 4, HIGHLIGHT: 8, COLOUR: 16 };
+export const STRIDES = { nodes: 64, prims: 32, items: 16, materials: 64, clusters: 48, work: 8 };
+const TABLE_BINDING = { nodes: 4, prims: 5, items: 6, materials: 7, clusters: 8, work: 9 };
+const SLICE = 64 * 1024 * 1024;
+const NO_ATTR = 0xffffffff;
+
+// ------------------------------------------------------------------------ helpers
+
+const align16 = (n) => Math.ceil(n / 16) * 16;
+
+/** A typed array as bytes. */
+const bytesOf = (a) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+
+/** Triangle list (vertex index values) of a strip or fan; `at(k)` gives vertex number k. */
+function trianglesOf(mode, count, at) {
+  const n = count - 2;
+  const out = new Uint32Array(Math.max(0, n) * 3);
+  for (let i = 0; i < n; i++) {
+    if (mode === 5) {
+      out[i * 3] = at(i);
+      out[i * 3 + 1] = at(i % 2 === 0 ? i + 1 : i + 2);
+      out[i * 3 + 2] = at(i % 2 === 0 ? i + 2 : i + 1);
+    } else {
+      out[i * 3] = at(i + 1);
+      out[i * 3 + 1] = at(i + 2);
+      out[i * 3 + 2] = at(0);
+    }
+  }
+  return out;
+}
+
+/**
+ * Cut the BIN into chunks that each fit one pool page, at bufferView boundaries. One chunk
+ * when the whole BIN fits. Chunk starts are rounded down to 16 so that offsets in a chunk and
+ * in its page agree modulo 16.
+ */
+export function planChunks(model, binLength, pageBytes) {
+  if (binLength <= pageBytes) return [{ start: 0, end: binLength }];
+  const views = model.bufferViews.filter((v) => model.buffers[v.buffer].glb).sort((a, b) => a.byteOffset - b.byteOffset);
+  const chunks = [];
+  let cur = null;
+  for (const v of views) {
+    const s = Math.floor(v.byteOffset / 16) * 16;
+    const e = v.byteOffset + v.byteLength;
+    if (e - s > pageBytes) throw new Error(`bufferView ${v.index} is ${v.byteLength} bytes; one geometry page holds ${pageBytes}`);
+    if (cur && e - cur.start <= pageBytes) cur.end = Math.max(cur.end, e);
+    else { cur = { start: s, end: e }; chunks.push(cur); }
+  }
+  return chunks;
+}
+
+// ------------------------------------------------------------------------- Scene
+
+export class Scene {
+  /**
+   * @param {GPUDevice} device
+   * @param {{ shaders: { scene: string, bounds: string }, pageBytes?: number, maxPages?: number }} opts
+   */
+  constructor(device, opts = {}) {
+    this.device = device;
+    const lim = device.limits || {};
+    const vertexStorage = lim.maxStorageBuffersInVertexStage ?? lim.maxStorageBuffersPerShaderStage ?? 8;
+    // vertex stage: pool pages + 6 tables + the cull's list (group 2) must fit
+    if (vertexStorage < 8) throw new Error(`this GPU allows ${vertexStorage} storage buffers in the vertex stage; the viewer needs 8`);
+    this.pages = Math.max(1, Math.min(opts.maxPages || 4, vertexStorage - 7));
+    this.pageBytes = opts.pageBytes;
+    this._createStorage();
+    this.dummy = device.createBuffer({ label: 'pool dummy', size: 16, usage: GPUBufferUsage.STORAGE });
+    this.shaders = opts.shaders;
+    this.bounds = new ClusterBounds(device, opts.shaders);
+    const ro = (binding, visibility) => ({ binding, visibility, buffer: { type: 'read-only-storage' } });
+    const renderEntries = [];
+    for (let i = 0; i < this.pages; i++) renderEntries.push(ro(i, GPUShaderStage.VERTEX));
+    for (const name of Object.keys(TABLE_BINDING)) renderEntries.push(ro(TABLE_BINDING[name], GPUShaderStage.VERTEX));
+    /** Group 0 of render pipelines. */
+    this.renderLayout = device.createBindGroupLayout({ label: 'scene (render)', entries: renderEntries });
+    /** Group 0 of the cull passes: work, clusters, items, nodes, materials at bindings 0..4. */
+    this.cullLayout = device.createBindGroupLayout({
+      label: 'scene (cull)',
+      entries: [0, 1, 2, 3, 4].map((b) => ro(b, GPUShaderStage.COMPUTE)),
+    });
+  }
+
+  _createStorage() {
+    this.pool = new GeometryPool(this.device, { pageBytes: this.pageBytes, maxPages: this.pages });
+    this.tables = {};
+    for (const name of Object.keys(STRIDES)) this.tables[name] = new SlotTable(this.device, { name, stride: STRIDES[name] });
+    this.graph = null;
+    this.model = null;
+    this.info = null;
+    this.nodeSlot = null;
+    this.primSlots = [];
+    this._groups = { key: '', render: null, cull: null };
+  }
+
+  /** Throw away the loaded file (tables and pool) and start empty again; layouts and pipelines stay. */
+  reset() {
+    for (const t of Object.values(this.tables)) t.dispose();
+    this.pool.dispose();
+    this._createStorage();
+  }
+
+  /** Compile what loading needs (the bounds pipeline). Call once before `load`. */
+  async init() { await this.bounds.init(this.pages); }
+
+  /** Page buffers padded to `n` entries with a dummy buffer, for a bind group of `n` pool bindings. */
+  poolBuffers(n = this.pages) {
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(i < this.pool.pages.length ? this.pool.pages[i].buffer : this.dummy);
+    return out;
+  }
+
+  _versionKey() {
+    return `${this.pool.version}|${Object.values(this.tables).map((t) => t.version).join(',')}`;
+  }
+
+  _groupsFresh() {
+    const key = this._versionKey();
+    if (this._groups.key === key) return this._groups;
+    const t = this.tables;
+    const buf = (b) => ({ buffer: b });
+    const render = [];
+    this.poolBuffers().forEach((b, i) => render.push({ binding: i, resource: buf(b) }));
+    for (const name of Object.keys(TABLE_BINDING)) render.push({ binding: TABLE_BINDING[name], resource: buf(t[name].buffer) });
+    this._groups = {
+      key,
+      render: this.device.createBindGroup({ label: 'scene (render)', layout: this.renderLayout, entries: render }),
+      cull: this.device.createBindGroup({
+        label: 'scene (cull)',
+        layout: this.cullLayout,
+        entries: ['work', 'clusters', 'items', 'nodes', 'materials'].map((name, i) => ({ binding: i, resource: buf(t[name].buffer) })),
+      }),
+    };
+    return this._groups;
+  }
+
+  renderBindGroup() { return this._groupsFresh().render; }
+  cullBindGroup() { return this._groupsFresh().cull; }
+
+  /** Number of work items (what the cull walks). */
+  get numWork() { return this.info ? this.info.work : 0; }
+
+  /** Write every table's dirty ranges. */
+  flush() {
+    let bytes = 0;
+    for (const t of Object.values(this.tables)) bytes += t.flush();
+    return bytes;
+  }
+
+  /** Show or hide a node (and, by default, everything below it). @returns {number} nodes changed */
+  setVisible(nodeIndex, visible, { subtree = true } = {}) {
+    if (isBroken('hidden-flag-ignored')) return 0;
+    const stack = [nodeIndex];
+    let n = 0;
+    while (stack.length) {
+      const i = stack.pop();
+      const slot = this.nodeSlot[i];
+      if (slot >= 0) {
+        const at = slot * (STRIDES.nodes / 4) + 12;
+        const f = this.tables.nodes.u32[at];
+        this.tables.nodes.u32[at] = visible ? f | NODE_FLAG.VISIBLE : f & ~NODE_FLAG.VISIBLE;
+        this.tables.nodes.mark(slot);
+        n++;
+      }
+      if (subtree) for (const c of this.model.nodes[i].children) stack.push(c);
+    }
+    return n;
+  }
+
+  /**
+   * Apply a loaded model to the (empty) scene.
+   * @param {object} model from buildModel
+   * @param {Uint8Array | null} bin the BIN chunk bytes
+   * @param {{ onPhase?: (name: string, ms: number) => void }} [opts]
+   * @returns {Promise<object>} the scene info (counts, core box, cameras, skipped shapes)
+   */
+  async load(model, bin, opts = {}) {
+    const mark = (name, t0) => { if (opts.onPhase) opts.onPhase(name, performance.now() - t0); };
+    const T = this.tables;
+    let t0 = performance.now();
+    this.model = model;
+    const graph = buildGraph(model);
+    this.graph = graph;
+
+    // ---- primitives that can be drawn, one record per (mesh, primitive) used by a live node
+    const skipped = [];
+    const primKey = new Map();
+    const plans = []; // one per prim slot
+    const usedMeshes = new Set();
+    for (const i of graph.order) if (model.nodes[i].mesh >= 0) usedMeshes.add(model.nodes[i].mesh);
+    const meshPrims = new Map(); // mesh -> [prim slot, ...]
+    for (const m of usedMeshes) {
+      const list = [];
+      model.meshes[m].primitives.forEach((p, k) => {
+        const plan = this._planPrimitive(model, bin, p, m, k, skipped);
+        if (plan === null) return;
+        primKey.set(`${m}:${k}`, plans.length);
+        list.push(plans.length);
+        plans.push(plan);
+      });
+      meshPrims.set(m, list);
+    }
+
+    // ---- the pool: the BIN as it is, then converted data
+    const binLength = bin ? bin.length : 0;
+    const chunks = binLength > 0 ? planChunks(model, binLength, this.pool.pageBytes) : [];
+    let convBytes = 0;
+    for (const p of plans) for (const d of [p.posData, p.idxData]) if (d) convBytes += align16(d.byteLength);
+    const chunkBytes = chunks.reduce((n, c) => n + align16(c.end - Math.floor(c.start / 16) * 16), 0);
+    if (chunks.length === 1 && this.pool.pages.length === 0 && chunkBytes + convBytes <= this.pool.pageBytes) {
+      this.pool.addPage(chunkBytes + convBytes + 4096);
+    }
+    for (const c of chunks) {
+      const start = Math.floor(c.start / 16) * 16;
+      c.alloc = this.pool.alloc(c.end - start);
+      c.start = start;
+    }
+    const where = (binOffset) => { // the chunk holding a BIN byte offset -> { page, byte } of that offset in the pool
+      for (const c of chunks) if (binOffset >= c.start && binOffset < c.end) return { page: c.alloc.page, byte: c.alloc.offset + (isBroken('pool-chunk-offset-ignored') ? 0 : binOffset - c.start) };
+      throw new Error(`BIN offset ${binOffset} is outside every pool chunk`);
+    };
+    const place = (data) => { // converted data: its own range, padded to a multiple of 4 bytes for writeBuffer
+      const r = this.pool.alloc(data.byteLength);
+      const bytes = new Uint8Array(Math.ceil(data.byteLength / 4) * 4);
+      bytes.set(bytesOf(data));
+      this.pool.write(r.page, r.offset, bytes);
+      return r;
+    };
+    mark('plan', t0);
+
+    t0 = performance.now();
+    // upload the BIN in slices; wait now and then so staging memory stays bounded
+    let sinceWait = 0;
+    for (const c of chunks) {
+      for (let at = c.start; at < c.end; at += SLICE) {
+        const end = Math.min(c.end, at + SLICE);
+        const part = bin.subarray(at, Math.min(end, bin.length));
+        const padded = part.byteLength % 4 === 0 ? part : (() => { const p = new Uint8Array(Math.ceil(part.byteLength / 4) * 4); p.set(part); return p; })();
+        this.pool.write(c.alloc.page, c.alloc.offset + (at - c.start), padded);
+        if (++sinceWait >= 2) { await this.device.queue.onSubmittedWorkDone(); sinceWait = 0; }
+      }
+    }
+    await this.device.queue.onSubmittedWorkDone();
+    mark('binUpload', t0);
+    t0 = performance.now();
+
+    // ---- prim records
+    const primSlot0 = T.prims.alloc(plans.length || 1);
+    plans.forEach((p, s) => {
+      let posPage; let posByte; let posStride;
+      if (p.posData) { const r = place(p.posData); posPage = r.page; posByte = r.offset; posStride = 3; }
+      else { const w = where(p.posOffset); posPage = w.page; posByte = w.byte; posStride = p.posStrideBytes / 4; }
+      let idxPage = 0; let idxByte = 0; let kind = 0;
+      if (p.idxData) { const r = place(p.idxData); idxPage = r.page; idxByte = r.offset; kind = p.idxData.BYTES_PER_ELEMENT === 2 ? 1 : 2; }
+      else if (p.idxOffset >= 0) { const w = where(p.idxOffset); idxPage = w.page; idxByte = w.byte; kind = p.idxComponent === 5123 ? 1 : 2; }
+      const u = T.prims.u32;
+      const at = (primSlot0 + s) * 8;
+      u[at] = (posPage & 0xffff) | (idxPage << 16);
+      u[at + 1] = posByte / 4;
+      u[at + 2] = posStride;
+      u[at + 3] = idxByte;
+      u[at + 4] = p.count;
+      u[at + 5] = kind | (p.mode << 2);
+      u[at + 6] = NO_ATTR;
+      u[at + 7] = p.material;
+      p.slot = primSlot0 + s;
+    });
+    T.prims.mark(primSlot0, plans.length || 1);
+    this.primSlots = plans.map((p) => p.slot);
+    const prim = (m, k) => plans[primKey.get(`${m}:${k}`)];
+
+    // ---- materials: one slot per glTF material plus a default
+    const nMat = model.materials.length + 1;
+    const mat0 = T.materials.alloc(nMat);
+    for (let i = 0; i < nMat; i++) {
+      const m = i < model.materials.length ? model.materials[i] : null;
+      const f = T.materials.f32;
+      const u = T.materials.u32;
+      const at = (mat0 + i) * 16;
+      const base = m ? m.pbrMetallicRoughness.baseColorFactor : [0.8, 0.8, 0.8, 1];
+      f.set(base, at);
+      f[at + 4] = m ? m.pbrMetallicRoughness.metallicFactor : 0;
+      f[at + 5] = m ? m.pbrMetallicRoughness.roughnessFactor : 1;
+      f[at + 6] = m ? m.alphaCutoff : 0.5;
+      f[at + 7] = m && m.normalTexture ? m.normalTexture.scale : 1;
+      if (m) f.set(m.emissiveFactor, at + 8);
+      const alphaMode = m ? ['OPAQUE', 'MASK', 'BLEND'].indexOf(m.alphaMode) : 0;
+      u[at + 11] = (m && m.doubleSided && !isBroken('double-sided-flag-not-set') ? 1 : 0) | (alphaMode << 1);
+      u[at + 12] = u[at + 13] = u[at + 14] = 0xffffffff; // texture slots: none (reserved for the pbr renderer)
+    }
+    const defaultMaterial = mat0 + model.materials.length;
+
+    // ---- nodes: one slot per live node
+    const node0 = T.nodes.alloc(graph.order.length || 1);
+    this.nodeSlot = new Int32Array(model.nodes.length).fill(-1);
+    graph.order.forEach((i, k) => {
+      const slot = node0 + k;
+      this.nodeSlot[i] = slot;
+      const m = graph.world.subarray(16 * i, 16 * i + 16);
+      const f = T.nodes.f32;
+      const at = slot * 16;
+      f.set([m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14]], at);
+      T.nodes.u32[at + 12] = NODE_FLAG.VISIBLE | (graph.mirrored[i] && !isBroken('mirror-flag-not-set') ? NODE_FLAG.MIRRORED : 0);
+      T.nodes.u32[at + 13] = slot;
+    });
+
+    // ---- items: one per (live mesh node, drawable primitive)
+    const itemList = [];
+    for (const i of graph.order) {
+      const mesh = model.nodes[i].mesh;
+      if (mesh < 0) continue;
+      model.meshes[mesh].primitives.forEach((p, k) => {
+        if (primKey.has(`${mesh}:${k}`)) itemList.push({ node: i, plan: prim(mesh, k) });
+      });
+    }
+    const item0 = itemList.length ? T.items.alloc(itemList.length) : 0;
+    itemList.forEach(({ node, plan }, k) => {
+      const at = (item0 + k) * 4;
+      const u = T.items.u32;
+      u[at] = this.nodeSlot[node];
+      u[at + 1] = plan.slot;
+      u[at + 2] = plan.material >= 0 ? mat0 + plan.material : defaultMaterial;
+      u[at + 3] = 1;
+    });
+    // prim records keep the glTF material index until here; the item holds the slot
+    plans.forEach((p) => { T.prims.u32[p.slot * 8 + 7] = p.material >= 0 ? mat0 + p.material : defaultMaterial; });
+
+    mark('tables', t0);
+    // ---- upload: tables, then wait for the GPU
+    t0 = performance.now();
+    this.flush();
+    await this.device.queue.onSubmittedWorkDone();
+    mark('upload', t0);
+
+    // ---- clusters and work items
+    t0 = performance.now();
+    let nClusters = 0;
+    for (const p of plans) nClusters += clusterCount(p.triangles);
+    const cl0 = nClusters ? T.clusters.alloc(nClusters) : 0;
+    let at = cl0;
+    for (const p of plans) {
+      p.cluster0 = at;
+      p.clusters = clusterCount(p.triangles);
+      for (let j = 0; j < p.clusters; j++, at++) {
+        const w = at * 12;
+        T.clusters.u32[w + 3] = j * CLUSTER_TRIANGLES * 3;
+        T.clusters.u32[w + 7] = Math.min(CLUSTER_TRIANGLES, p.triangles - j * CLUSTER_TRIANGLES);
+        T.clusters.u32[w + 8] = p.slot;
+      }
+    }
+    let nWork = 0;
+    for (const { plan } of itemList) nWork += plan.clusters;
+    const work0 = nWork ? T.work.alloc(nWork) : 0;
+    let wk = work0;
+    itemList.forEach(({ plan }, k) => {
+      for (let j = 0; j < plan.clusters; j++, wk++) {
+        T.work.u32[wk * 2] = plan.cluster0 + j;
+        T.work.u32[wk * 2 + 1] = item0 + k;
+      }
+    });
+    this.flush();
+    if (nClusters) await this.bounds.run(this, cl0, nClusters);
+    mark('clusters', t0);
+
+    const box = coreBox(model, graph);
+    const tot = totals(model, graph);
+    this.info = {
+      nodes: graph.order.length,
+      items: itemList.length,
+      prims: plans.length,
+      materials: nMat,
+      clusters: nClusters,
+      work: nWork,
+      triangles: itemList.reduce((n, { plan }) => n + plan.triangles, 0),
+      uniqueTriangles: plans.reduce((n, p) => n + p.triangles, 0),
+      firstCluster: cl0,
+      firstWork: work0,
+      firstItem: item0,
+      firstNode: node0,
+      pool: { pages: this.pool.pages.length, bytes: this.pool.totalBytes, used: this.pool.usedBytes },
+      box,
+      cameras: fileCameras(model, graph),
+      skipped,
+      totals: tot,
+    };
+    return this.info;
+  }
+
+  /** Decide how one primitive reaches the GPU: read in place from the BIN, or converted on the CPU. */
+  _planPrimitive(model, bin, p, mesh, k, skipped) {
+    const where = `mesh ${mesh} primitive ${k}`;
+    if (p.mode < 4) { skipped.push(`${where}: ${['points', 'lines', 'line loops', 'line strips'][p.mode]} are not drawn yet`); return null; }
+    if (p.attributes.POSITION === undefined) { skipped.push(`${where}: no POSITION`); return null; }
+    if (p.usableCount === 0) { skipped.push(`${where}: no complete triangle`); return null; }
+    const pos = model.accessors[p.attributes.POSITION];
+    const inBin = (a) => a.bufferView >= 0 && a.sparse === null && a.aligned && model.buffers[model.bufferViews[a.bufferView].buffer].glb;
+    const plan = { mode: 4, material: p.material, posData: null, posOffset: 0, posStrideBytes: 0, idxData: null, idxOffset: -1, idxComponent: 0, count: 0, triangles: 0 };
+    if (inBin(pos) && pos.componentType === 5126 && bin) {
+      plan.posOffset = pos.bufferOffset;
+      plan.posStrideBytes = pos.byteStride;
+    } else {
+      plan.posData = readAccessorFloat(model, pos.index, bin);
+    }
+    let indexOf = (i) => i; // vertex number of index number i
+    let raw = null;
+    if (p.indices >= 0) {
+      const acc = model.accessors[p.indices];
+      const direct = inBin(acc) && acc.byteStride === acc.componentSize && (acc.componentType === 5123 || acc.componentType === 5125) && bin;
+      if (direct && p.mode === 4) {
+        plan.idxOffset = acc.bufferOffset;
+        plan.idxComponent = acc.componentType;
+      } else {
+        raw = readAccessor(model, acc.index, bin);
+        indexOf = (i) => raw[i];
+      }
+    }
+    const n = p.usableCount;
+    if (p.mode === 4) {
+      plan.count = n;
+      plan.triangles = n / 3;
+      if (raw) plan.idxData = raw.BYTES_PER_ELEMENT === 4 ? Uint32Array.from(raw.subarray(0, n)) : Uint16Array.from(raw.subarray(0, n));
+    } else {
+      plan.idxData = trianglesOf(p.mode, n, indexOf); // strips and fans become triangle lists
+      plan.count = plan.idxData.length;
+      plan.triangles = plan.idxData.length / 3;
+    }
+    plan.mode = 4;
+    return plan;
+  }
+
+  dispose() {
+    for (const t of Object.values(this.tables)) t.dispose();
+    this.pool.dispose();
+    this.dummy.destroy();
+    this.bounds.dispose();
+  }
+}

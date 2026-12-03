@@ -1,0 +1,55 @@
+<!--
+Copyright 2026 Shaun Ansari
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polaris stats</title>
+<style>
+  :root { color-scheme: dark; --bg: #14161a; --panel: #1e2127; --line: #343a44; --text: #e3e6ea; --dim: #98a1ad; --bad: #ff7b72; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, Segoe UI, sans-serif; }
+  body.dragging { outline: 2px dashed var(--dim); outline-offset: -10px; }
+  header { display: flex; gap: 10px; align-items: center; padding: 12px 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; }
+  .btn { background: var(--panel); border: 1px solid var(--line); color: var(--text); padding: 5px 11px; border-radius: 6px; cursor: pointer; font: inherit; text-decoration: none; }
+  .btn:hover { border-color: var(--dim); }
+  main { max-width: 960px; margin: 0 auto; padding: 8px 18px 60px; }
+  section { margin: 18px 0; }
+  h2 { font-size: 15px; margin: 0 0 6px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 3px 12px 3px 0; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 500; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .dim { color: var(--dim); margin: 2px 0 6px; }
+  .error { border: 1px solid var(--bad); color: var(--bad); border-radius: 6px; padding: 10px 14px; }
+  .swatch { display: inline-block; width: 28px; height: 14px; border-radius: 3px; border: 1px solid var(--line); vertical-align: middle; }
+  ul { margin: 4px 0; padding-left: 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Polaris stats</h1>
+  <label class="btn" for="file">Open GLB</label>
+  <input id="file" type="file" accept=".glb,model/gltf-binary" hidden>
+  <a class="btn" href="index.html">Viewer</a>
+  <span class="dim">Works without WebGPU. Choose a GLB or drop one on the page.</span>
+</header>
+<main id="result"><p class="dim">No file open.</p></main>
+<script type="module" src="./src/ui/stats.js"></script>
+</body>
+</html>

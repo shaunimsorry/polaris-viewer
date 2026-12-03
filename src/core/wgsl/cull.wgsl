@@ -1,0 +1,150 @@
+// Copyright 2026 Shaun Ansari
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// GPU cull (draw-design section 8): every work item (cluster of an item) is tested against
+// the frustum and the hidden flags, then the survivors are written to one list per raster
+// bucket in a STABLE order (ascending work index), so the draw order is the same in every
+// frame. Three passes:
+//   flag     per work item: visible bucket (0 = culled), and a count per workgroup and bucket
+//   scan     one workgroup: exclusive scan of the per-workgroup counts, indirect draw arguments
+//   compact  per work item: write its index to lists[bucket][base[workgroup] + rank in workgroup]
+// Buckets: 0 = cull back faces (ccw front), 1 = mirrored node (cw front), 2 = double sided (no culling).
+// A shader module is the `types` section of scene.wgsl followed by this file.
+
+@group(0) @binding(0) var<storage, read> work: array<vec2u>;
+@group(0) @binding(1) var<storage, read> clusters: array<Cluster>;
+@group(0) @binding(2) var<storage, read> items: array<Item>;
+@group(0) @binding(3) var<storage, read> nodes: array<Node>;
+@group(0) @binding(4) var<storage, read> materials: array<Material>;
+@group(1) @binding(0) var<uniform> frame: Frame;
+@group(2) @binding(0) var<storage, read_write> flags: array<u32>;
+@group(2) @binding(1) var<storage, read_write> counts: array<u32>;   // 4 per workgroup: bucket 0, 1, 2, unused
+@group(2) @binding(2) var<storage, read_write> bases: array<u32>;    // 4 per workgroup, exclusive scan of counts
+@group(2) @binding(3) var<storage, read_write> lists: array<u32>;    // 3 lists of frame.info.z entries
+@group(2) @binding(4) var<storage, read_write> args: array<u32>;     // 3 x drawIndirect (vertexCount, instanceCount, 0, 0)
+@group(2) @binding(5) var<storage, read_write> stats: array<atomic<u32>>; // 0: in frustum, 1: drawn
+
+const WG: u32 = 64u;
+
+/** True when the box (local space) of the node is not entirely outside one frustum plane. */
+fn boxInFrustum(mn: vec3f, mx: vec3f, nd: Node) -> bool {
+  var outside = 31u; // bit i stays set while every corner so far is outside plane i
+  for (var k = 0u; k < 8u; k++) {
+    let corner = select(mn, mx, vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u));
+    let rel = worldOf(nd, corner) - frame.eyeHi.xyz - frame.eyeLo.xyz;
+    for (var i = 0u; i < 5u; i++) {
+      let pl = frame.planes[i];
+      if (dot(pl.xyz, rel) + pl.w >= 0.0) { outside = outside & ~(1u << i); }
+    }
+  }
+  return outside == 0u;
+}
+
+var<workgroup> wgCount: array<atomic<u32>, 4>;
+var<workgroup> wgStat: array<atomic<u32>, 2>;
+
+@compute @workgroup_size(64)
+fn flag(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let wgl = wg.x + wg.y * 65535u;
+  let w = wgl * WG + li;
+  if (li < 4u) { atomicStore(&wgCount[li], 0u); }
+  if (li < 2u) { atomicStore(&wgStat[li], 0u); }
+  workgroupBarrier();
+  if (w < frame.info.x) {
+    let wi = work[w];
+    let c = clusters[wi.x];
+    let item = items[wi.y];
+    let nd = nodes[item.node];
+    var f = 0u;
+    if (c.tri > 0u && boxInFrustum(c.mn, c.mx, nd)) {
+      atomicAdd(&wgStat[0], 1u);
+      if ((nd.flags & NODE_VISIBLE) != 0u && (item.flags & ITEM_VISIBLE) != 0u) {
+        var b = 0u;
+        if ((materials[item.material].flags & MAT_DOUBLE_SIDED) != 0u) { b = 2u; }
+        else if ((nd.flags & NODE_MIRRORED) != 0u) { b = 1u; }
+        f = b + 1u;
+        atomicAdd(&wgCount[b], 1u);
+        atomicAdd(&wgStat[1], 1u);
+      }
+    }
+    flags[w] = f;
+  }
+  workgroupBarrier();
+  if (li == 0u) {
+    for (var b = 0u; b < 3u; b++) { counts[wgl * 4u + b] = atomicLoad(&wgCount[b]); }
+    atomicAdd(&stats[0], atomicLoad(&wgStat[0]));
+    atomicAdd(&stats[1], atomicLoad(&wgStat[1]));
+  }
+}
+
+var<workgroup> chunkSum: array<vec4u, 256>;
+
+@compute @workgroup_size(256)
+fn scan(@builtin(local_invocation_index) t: u32) {
+  let nwg = frame.info.y;
+  let chunk = (nwg + 255u) / 256u;
+  let lo = t * chunk;
+  let hi = min(lo + chunk, nwg);
+  var s = vec3u(0u);
+  for (var i = lo; i < hi; i++) { s += vec3u(counts[i * 4u], counts[i * 4u + 1u], counts[i * 4u + 2u]); }
+  chunkSum[t] = vec4u(s, 0u);
+  workgroupBarrier();
+  if (t == 0u) {
+    var run = vec3u(0u);
+    for (var j = 0u; j < 256u; j++) {
+      let v = chunkSum[j].xyz;
+      chunkSum[j] = vec4u(run, 0u);
+      run += v;
+    }
+    for (var b = 0u; b < 3u; b++) {
+      args[b * 4u] = 3u * CLUSTER_TRIS;
+      args[b * 4u + 1u] = run[b];
+      args[b * 4u + 2u] = 0u;
+      args[b * 4u + 3u] = 0u;
+    }
+  }
+  workgroupBarrier();
+  var run = chunkSum[t].xyz;
+  for (var i = lo; i < hi; i++) {
+    bases[i * 4u] = run.x;
+    bases[i * 4u + 1u] = run.y;
+    bases[i * 4u + 2u] = run.z;
+    run += vec3u(counts[i * 4u], counts[i * 4u + 1u], counts[i * 4u + 2u]);
+  }
+}
+
+var<workgroup> wgFlag: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn compact(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let wgl = wg.x + wg.y * 65535u;
+  let w = wgl * WG + li;
+  var f = 0u;
+  if (w < frame.info.x) { f = flags[w]; }
+  wgFlag[li] = f;
+  workgroupBarrier();
+  if (f == 0u) { return; }
+  var before = 0u;
+  var total = 0u;
+  for (var j = 0u; j < WG; j++) {
+    if (wgFlag[j] == f) {
+      total++;
+      if (j < li) { before++; }
+    }
+  }
+  var rank = before;
+  if (frame.info.w == 1u) { rank = total - 1u - before; } // planted break: reversed within the workgroup
+  let b = f - 1u;
+  lists[b * frame.info.z + bases[wgl * 4u + b] + rank] = w;
+}
