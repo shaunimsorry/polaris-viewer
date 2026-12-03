@@ -1,0 +1,8 @@
+# Test scenes never go into the repository.
+testdata/
+
+# Team briefs, notes and hand-overs (contain machine paths).
+team/
+
+# Local tool state and agent worktrees.
+.claude/
