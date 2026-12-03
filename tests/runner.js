@@ -12,34 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Test runner for the browser.
+// Test runner for the browser. It collects FACTS and posts them; it never judges.
+// tools/helper.py (judge) decides pass, fail or error. The design is in
+// team/notes/harness-design.md.
 //
-// A test is `{ name, break: '<break name>', rule: async (ctx) => { ... } }`.
-// A failing assertion throws. The runner runs every rule twice:
-//   1. normally: it must pass;
-//   2. with its planted break switched on (see src/core/testhooks.js): it must fail,
-//      and the rule must have asked `isBroken(<its break>)` before failing.
-// A rule that still passes with its break on, or that fails without ever looking
-// at its break, cannot be shown to test anything. That is a FAILURE.
+// A test is `{ name, break: '<break name>', rule: async (ctx) => { ... } }` in a file
+// tests/**/*.test.js that exports `tests`. A failing assertion throws. Every test runs
+// three times, each with a fresh frozen `ctx`: normal, broken (the planted break on,
+// see src/core/testhooks.js) and normal again. For each run the runner records: what
+// the rule threw, uncaught errors and unhandled rejections, GPU errors, GPU error
+// scopes left open or popped, a lost GPU device, timers left pending, and every
+// `isBroken` answer (with the file that asked).
 //
-// Errors that nobody awaited (uncaught errors, unhandled rejections, uncaptured
-// WebGPU errors, a lost device) are charged to the run that was going on and
-// fail that test; any that arrive later fail the whole run.
+// Late errors: a run closes only after its timers are cancelled, the GPU is flushed
+// and 2 event-loop turns have passed. An error is charged to whatever is open when it
+// arrives: a run, "between tests", or the fixed window after the last test.
 //
-// A rule that times out, a missing GPU, or a break that cannot be switched on are
-// HARNESS errors: the run stops, and the helper exits 2.
+// A rule that times out, a missing GPU or a switch the page does not know are HARNESS
+// problems: they are reported as such, and a timeout stops the suite.
 //
-// Test modules are listed in tests/index.js. Each exports `tests` (a non-empty
-// array). The page tests/runner.html calls `main()`: run, show the result, POST
-// it to the helper (tools/helper.py, `test`).
-//
-// Query parameters (all set by the helper): token, filter, suite (index module,
-// relative to tests/), rto (run timeout in ms), hbreak (harness self-check only).
+// The helper serves the plan (GET /harness/plan) and takes the facts (POST /result,
+// with the run token in X-Polaris-Token). The page URL carries only the token.
 
-import { enableTestMode, isBroken, runWithBreak, _legacyUrlCheck } from '../src/core/testhooks.js';
+import { _beginRun, _endRun, isBroken } from '../src/core/testhooks.js';
 
-/** Longest a single run of a rule may take. */
-export const RUN_TIMEOUT_MS = 10000;
+// The originals, kept for the runner's own use. Tests get wrapped timers (see below).
+const realFetch = globalThis.fetch.bind(globalThis);
+const origSetTimeout = globalThis.setTimeout.bind(globalThis);
+const origClearTimeout = globalThis.clearTimeout.bind(globalThis);
+const origSetInterval = globalThis.setInterval.bind(globalThis);
+const origClearInterval = globalThis.clearInterval.bind(globalThis);
+const origRaf = globalThis.requestAnimationFrame ? globalThis.requestAnimationFrame.bind(globalThis) : null;
+const origCaf = globalThis.cancelAnimationFrame ? globalThis.cancelAnimationFrame.bind(globalThis) : null;
 
 export class AssertionError extends Error {
   constructor(message) {
@@ -48,7 +52,7 @@ export class AssertionError extends Error {
   }
 }
 
-/** The harness (not a rule) is at fault: stop the run, helper exits 2. */
+/** The harness (not a rule) is at fault. */
 export class HarnessError extends Error {
   constructor(message) {
     super(message);
@@ -56,65 +60,208 @@ export class HarnessError extends Error {
   }
 }
 
-// Harness self-check switches: each turns one fix off so that `helper.py selfcheck`
-// can show its fixture then passes falsely. Only the helper's selfcheck sets them.
-const hbreaks = new Set(
-  (typeof location === 'object' ? new URLSearchParams(location.search).get('hbreak') || '' : '')
-    .split(',').filter(Boolean));
-const hbroken = (name) => hbreaks.has(name);
-if (hbroken('legacy-testpage')) _legacyUrlCheck(true);
-
 function describeError(e) {
+  if (e instanceof AssertionError) return e.message;
   if (e instanceof Error) return e.name === 'Error' ? e.message : `${e.name}: ${e.message}`;
   return String(e);
 }
 
-// ----------------------------------------------------------------- late errors
+// ------------------------------------------------------------------------ state
 
-const errorLog = []; // { msg, charged }
+let plan = null; // { files, filter, runTimeoutMs, lateMs, switches, off }
+let current = null; // the open run, or null
+let phase = 'between'; // where an error goes when no run is open: 'between' or 'after'
+const late = []; // [{ when, msg }]
 
-function recordError(msg) {
-  errorLog.push({ msg: String(msg).slice(0, 500), charged: false });
+/** True when the helper has switched the guard `name` off (selfcheck only). */
+function off(name) {
+  if (!plan.switches.includes(name)) throw new HarnessError(`unknown switch: ${name}`);
+  return plan.off.includes(name);
 }
 
-/** Errors recorded since `mark` that no earlier run has taken. */
-function takeUncaught(mark) {
-  const out = [];
-  for (let i = mark; i < errorLog.length; i++) {
-    if (!errorLog[i].charged) {
-      errorLog[i].charged = true;
-      out.push(errorLog[i].msg);
-    }
-  }
-  return out;
+/** Charge an error to the open run, or else to the time window we are in. */
+function charge(field, text) {
+  const msg = String(text).slice(0, 500);
+  if (current) current[field].push(msg);
+  else late.push({ when: phase, msg });
 }
 
-/** Let late errors arrive: wait for queued GPU work, then a few event-loop turns. */
-async function settle(ctx) {
-  if (hbroken('late-errors')) return;
-  if (ctx.flushGpu) await ctx.flushGpu();
-  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
-}
+const channel = new MessageChannel();
+/** One turn of the event loop that does not wait for the 4 ms timer clamp. */
+const turn = () => new Promise((resolve) => {
+  channel.port1.onmessage = () => resolve();
+  channel.port2.postMessage(0);
+});
 
 function withTimeout(promise, ms) {
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => {
+    timer = origSetTimeout(() => {
       const e = new HarnessError(`rule timed out after ${ms} ms`);
       e.timeout = true;
       reject(e);
     }, ms);
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([promise, timeout]).finally(() => origClearTimeout(timer));
+}
+
+// ----------------------------------------------------------------------- timers
+//
+// From the start of the page, timers made during a run are tracked. At the end of the
+// run, any still pending are counted (the run is not clean) and then cancelled, so they
+// cannot fire during a later test. Timers made outside a run are not tracked.
+
+const pendingTimers = new Map(); // "t12" | "a5" -> cancel()
+
+function installTimers() {
+  if (off('timers')) return;
+  const make = (prefix, create, cancel, once) => (fn, ...rest) => {
+    if (current === null || typeof fn !== 'function') return create(fn, ...rest);
+    let id;
+    const cb = once ? (...a) => { pendingTimers.delete(prefix + id); return fn(...a); } : fn;
+    id = create(cb, ...rest);
+    pendingTimers.set(prefix + id, () => cancel(id));
+    return id;
+  };
+  const clear = (prefix, cancel) => (id) => { pendingTimers.delete(prefix + id); cancel(id); };
+  globalThis.setTimeout = make('t', origSetTimeout, origClearTimeout, true);
+  globalThis.setInterval = make('t', origSetInterval, origClearInterval, false);
+  globalThis.clearTimeout = clear('t', origClearTimeout);
+  globalThis.clearInterval = clear('t', origClearInterval);
+  if (origRaf) {
+    globalThis.requestAnimationFrame = make('a', origRaf, origCaf, true);
+    globalThis.cancelAnimationFrame = clear('a', origCaf);
+  }
+}
+
+/** Count and cancel the timers a run left behind. */
+function endTimers(run) {
+  run.timers = pendingTimers.size;
+  for (const cancel of pendingTimers.values()) cancel();
+  pendingTimers.clear();
+}
+
+// -------------------------------------------------------------------------- GPU
+
+// One shared device per page, made by ctx.gpu(). Every device made on the page, by a
+// test or by product code, is instrumented: GPUAdapter.requestDevice is wrapped. A run
+// pushes three error scopes (validation, out-of-memory, internal) on every live device
+// when it starts, and pops until the stack is empty when it ends. Errors the pops return
+// are the run's. Scopes left open, or popped that were not the test's, are counted too.
+
+const SCOPES = ['validation', 'out-of-memory', 'internal'];
+const MAX_POPS = SCOPES.length + 16;
+const liveDevices = new Set();
+const lostNoted = new WeakSet();
+let sharedGpu = null;
+let sharedDevice = null;
+
+function errorKind(err) {
+  if (typeof GPUValidationError !== 'undefined' && err instanceof GPUValidationError) return 'validation';
+  if (typeof GPUOutOfMemoryError !== 'undefined' && err instanceof GPUOutOfMemoryError) return 'out-of-memory';
+  if (typeof GPUInternalError !== 'undefined' && err instanceof GPUInternalError) return 'internal';
+  return (err && err.constructor && err.constructor.name) || 'unknown';
+}
+
+/** A device is gone. Losing the shared device fails the run; a product device that destroyed itself is normal. */
+function noteLost(device, reason, message) {
+  if (lostNoted.has(device)) return;
+  lostNoted.add(device);
+  liveDevices.delete(device);
+  const isShared = device === sharedDevice;
+  if (isShared) {
+    sharedDevice = null;
+    sharedGpu = null; // the next ctx.gpu() makes a new one
+  }
+  if ((isShared || reason !== 'destroyed') && !off('device-lost')) {
+    if (current) current.lost = { reason, message: String(message).slice(0, 300) };
+    else late.push({ when: phase, msg: `GPU device lost (${reason}): ${message}` });
+  }
+}
+
+function instrument(device) {
+  if (liveDevices.has(device)) return;
+  liveDevices.add(device);
+  if (!off('gpu-uncaptured')) {
+    device.addEventListener('uncapturederror', (ev) => charge('gpu', `GPU uncaptured error: ${ev.error && ev.error.message}`));
+  }
+  device.lost.then((info) => noteLost(device, info.reason, info.message));
+  if (current && !off('gpu-scopes')) for (const filter of SCOPES) device.pushErrorScope(filter);
+}
+
+function installGpu() {
+  if (typeof GPUAdapter === 'undefined' || typeof GPUDevice === 'undefined') return;
+  const requestDevice = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = async function (...args) {
+    const device = await requestDevice.apply(this, args);
+    instrument(device);
+    return device;
+  };
+  // device.lost resolves some turns after destroy(); note it at once so the run is charged for sure.
+  const destroy = GPUDevice.prototype.destroy;
+  GPUDevice.prototype.destroy = function () {
+    if (liveDevices.has(this)) noteLost(this, 'destroyed', 'destroy() was called');
+    return destroy.call(this);
+  };
+}
+
+function ctxGpu() {
+  sharedGpu ||= (async () => {
+    if (!navigator.gpu) throw new HarnessError('navigator.gpu is not available');
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new HarnessError('no WebGPU adapter');
+    let device;
+    try {
+      device = await adapter.requestDevice();
+    } catch (e) {
+      throw new HarnessError(`could not create a GPU device: ${describeError(e)}`);
+    }
+    sharedDevice = device;
+    return { adapter, device };
+  })();
+  return sharedGpu;
+}
+
+async function gpuBegin() {
+  if (off('gpu-scopes')) return;
+  for (const device of liveDevices) for (const filter of SCOPES) device.pushErrorScope(filter);
+}
+
+async function flush(device) {
+  try {
+    await device.queue.onSubmittedWorkDone();
+    return true;
+  } catch {
+    return false; // the device is gone; noteLost has the story
+  }
+}
+
+async function gpuEnd(run) {
+  for (const device of [...liveDevices]) {
+    if (!(await flush(device)) || off('gpu-scopes')) continue;
+    let popped = 0;
+    while (popped < MAX_POPS) {
+      let err;
+      try {
+        err = await device.popErrorScope();
+      } catch {
+        break; // the stack is empty
+      }
+      popped++;
+      if (err) run.gpu.push(`GPU ${errorKind(err)} error: ${err.message}`.slice(0, 500));
+    }
+    run.scopes += popped - SCOPES.length;
+  }
+}
+
+async function gpuFlushAll() {
+  for (const device of [...liveDevices]) await flush(device);
 }
 
 // ------------------------------------------------------------------------- ctx
 
-/**
- * The context passed to every rule.
- * @param {{ gpu?: () => Promise<{adapter: GPUAdapter, device: GPUDevice}>, flushGpu?: () => Promise<void> }} [opts]
- */
-export function makeCtx(opts = {}) {
+/** A new context for one run. `ctx` is frozen, so a test cannot change it for later tests. */
+function makeCtx() {
   return {
     assert(cond, msg = 'assertion failed') {
       if (!cond) throw new AssertionError(msg);
@@ -125,7 +272,7 @@ export function makeCtx(opts = {}) {
       }
     },
     near(actual, expected, eps, msg = '') {
-      if (isBroken('selftest-near-accepts-all')) return; // planted break (see tests/selftest.js)
+      if (isBroken('selftest-near-accepts-all')) return; // planted break (see tests/selftest.test.js)
       if (!(Math.abs(actual - expected) <= eps)) {
         throw new AssertionError(`${msg ? msg + ': ' : ''}expected ${expected} +/- ${eps}, got ${actual}`);
       }
@@ -138,258 +285,146 @@ export function makeCtx(opts = {}) {
       }
       throw new AssertionError(msg);
     },
-    /** Adapter and device, created once and shared by all tests. */
-    gpu: opts.gpu || (async () => { throw new HarnessError('no GPU in this context'); }),
-    flushGpu: opts.flushGpu,
+    /** `{ adapter, device }`, created once and shared by all tests. */
+    gpu: ctxGpu,
   };
 }
 
-// ------------------------------------------------------------------- one test
+// ---------------------------------------------------------------------- one run
 
-async function runOnce(test, ctx, brk, timeoutMs) {
+let sharedCtx = null; // only when the fresh-ctx guard is switched off
+
+async function doRun(test, kind, brk) {
+  const run = { kind, threw: null, uncaught: [], gpu: [], scopes: 0, lost: null, timers: 0, hits: [], ms: 0, timedOut: false, harness: null };
   const t0 = performance.now();
-  const mark = errorLog.length;
-  const go = () => withTimeout(Promise.resolve().then(() => test.rule(ctx)), timeoutMs);
-  let r;
+  const ctx = off('fresh-ctx') ? (sharedCtx ||= makeCtx()) : Object.freeze(makeCtx());
+  current = run;
+  pendingTimers.clear();
+  await gpuBegin(run);
+  _beginRun(brk);
   try {
-    r = await runWithBreak(brk, go);
-  } catch (e) { // the break could not even be switched on
-    if (!hbroken('legacy-testpage')) {
-      throw new HarnessError(`could not run with break "${brk}": ${describeError(e)}`);
-    }
-    r = { ok: false, error: e, hits: new Set(brk ? [brk] : []) }; // old behaviour: any failure proves the break
+    await withTimeout(Promise.resolve().then(() => test.rule(ctx)), plan.runTimeoutMs);
+  } catch (e) {
+    if (e instanceof HarnessError && e.timeout) run.timedOut = true;
+    else if (e instanceof HarnessError) run.harness = e.message;
+    else run.threw = describeError(e);
   }
-  if (!r.ok && r.error instanceof HarnessError) {
-    if (r.error.timeout && hbroken('stop-on-timeout')) {
-      // old behaviour: a timeout is just another failure and the run goes on
-    } else if (r.error.timeout && brk && hbroken('timeout-proof')) {
-      r.hits.add(brk); // old behaviour: a timeout in the broken run proves the break
-    } else {
-      throw r.error;
+  endTimers(run);
+  if (!run.timedOut) {
+    await gpuEnd(run);
+    if (!off('settle')) {
+      await turn();
+      await turn();
     }
   }
-  await settle(ctx);
-  const uncaught = takeUncaught(mark);
-  return { ok: r.ok, ms: performance.now() - t0, error: r.ok ? null : describeError(r.error), uncaught, hits: [...r.hits] };
+  run.hits = _endRun();
+  current = null;
+  run.ms = performance.now() - t0;
+  return run;
 }
 
-/**
- * Run one test through its two runs and judge it. Returns
- * { name, break, ok, failure, normal, broken, ms }. `ok` is true only when the
- * normal run passed, the broken run failed, and the rule had asked for its break.
- * Throws HarnessError when the harness itself is at fault (timeout, no GPU, ...).
- */
-export async function runTest(test, ctx, { timeoutMs = RUN_TIMEOUT_MS } = {}) {
-  const name = String(test && test.name);
-  const brk = test && test.break;
-  const out = { name, break: typeof brk === 'string' ? brk : null, ok: false, failure: null, normal: null, broken: null, ms: 0 };
-  const t0 = performance.now();
-  if (!test || typeof test.name !== 'string' || test.name === '') {
-    out.failure = 'malformed test: needs a name';
-  } else if (typeof test.rule !== 'function') {
-    out.failure = 'malformed test: rule must be a function';
-  } else if (typeof brk !== 'string' || brk === '') {
-    out.failure = 'malformed test: needs a planted break name (test cannot fail)';
-  } else {
+// ------------------------------------------------------------------ all the tests
+
+async function post(path, body) {
+  try {
+    const r = await realFetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Polaris-Token': new URLSearchParams(location.search).get('token') || '' },
+      body: JSON.stringify(body),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+function malformedReason(t) {
+  if (t === null || typeof t !== 'object') return 'not an object';
+  if (typeof t.name !== 'string' || t.name === '') return 'needs a non-empty name';
+  if (typeof t.rule !== 'function') return 'rule must be a function';
+  if (typeof t.break !== 'string' || t.break === '') return 'needs a planted break name (a test that cannot fail is not a test)';
+  return null;
+}
+
+/** Import every planned test file. A file that fails to load is a fact, not a stop. */
+async function loadFiles() {
+  const files = [];
+  const found = [];
+  for (const path of plan.files) {
+    const f = { path, error: null, tests: 0 };
+    files.push(f);
     try {
-      out.normal = await runOnce(test, ctx, null, timeoutMs);
-      out.broken = await runOnce(test, ctx, brk, timeoutMs);
-    } catch (e) {
-      if (e instanceof HarnessError && !e.testName) {
-        e.testName = name;
-        e.message = `test "${name}": ${e.message}`;
+      const mod = await import('/' + path);
+      if (Array.isArray(mod.tests)) {
+        f.tests = mod.tests.length;
+        for (const test of mod.tests) found.push({ file: path, test });
       }
-      throw e;
-    }
-    const checked = out.broken.hits.includes(brk);
-    out.broken.breakChecked = checked || hbroken('break-proof'); // old behaviour: assume it was
-    const uncaught = [...out.normal.uncaught, ...out.broken.uncaught];
-    if (!out.normal.ok) out.failure = `normal run failed: ${out.normal.error}`;
-    else if (uncaught.length) out.failure = `uncaught error during the test: ${uncaught[0]}`;
-    else if (out.broken.ok) {
-      out.failure = checked
-        ? `test cannot fail: planted break "${brk}" did not make the rule fail`
-        : `test cannot fail: the rule never asked for its break "${brk}" and did not fail`;
-    } else if (!out.broken.breakChecked) {
-      out.failure = `break "${brk}" was never checked: the rule failed for another reason (${out.broken.error})`;
-    } else out.ok = true;
-  }
-  out.ms = performance.now() - t0;
-  return out;
-}
-
-// ------------------------------------------------------------------- all tests
-
-function failureEntry(name, failure) {
-  return { name, break: null, ok: false, failure, normal: null, broken: null, ms: 0 };
-}
-
-/** Load the modules listed in the suite index; collect their tests. */
-async function loadTests(suite) {
-  const tests = [];
-  const loadFailures = [];
-  const indexUrl = new URL(`./${suite}`, import.meta.url).href;
-  const specs = (await import(indexUrl)).default;
-  if (!Array.isArray(specs)) throw new Error(`${suite} must export default an array of module paths`);
-  for (const spec of specs) {
-    try {
-      const mod = await import(new URL(spec, indexUrl).href);
-      if (!Array.isArray(mod.tests)) throw new Error('module does not export a `tests` array');
-      if (mod.tests.length === 0 && !hbroken('empty-module')) throw new Error('module exports no tests (empty `tests` array)');
-      for (const t of mod.tests) tests.push(t);
     } catch (e) {
-      loadFailures.push(failureEntry(`load ${spec}`, `module failed to load: ${describeError(e)}`));
+      f.error = describeError(e);
     }
   }
-  return { tests, loadFailures };
+  return { files, found };
 }
-
-/**
- * Run everything whose name contains `filter` (case-insensitive). Results are
- * pushed to `results` as they come, so a harness error keeps the earlier ones.
- */
-export async function runAll(filter, ctx, { suite = 'index.js', results = [], onStart = null, timeoutMs = RUN_TIMEOUT_MS } = {}) {
-  const { tests, loadFailures } = await loadTests(suite);
-  const needle = filter.toLowerCase();
-  results.push(...loadFailures);
-  const seen = new Set();
-  let skipped = 0;
-  let index = 0;
-  for (const test of tests) {
-    const name = test && test.name;
-    if (needle && !(typeof name === 'string' && name.toLowerCase().includes(needle))) { skipped++; continue; }
-    if (typeof name === 'string' && seen.has(name)) {
-      results.push(failureEntry(name, 'duplicate test name'));
-      continue;
-    }
-    seen.add(name);
-    if (onStart) await onStart(index, String(name));
-    index++;
-    results.push(await runTest(test, ctx, { timeoutMs }));
-  }
-  return { results, skipped };
-}
-
-// ---------------------------------------------------------------- page output
 
 function show(result, posted) {
   const root = document.getElementById('out') || document.body;
   root.textContent = '';
-  const add = (tag, text, cls) => {
+  const add = (tag, text) => {
     const el = document.createElement(tag);
     el.textContent = text;
-    if (cls) el.className = cls;
     root.appendChild(el);
-    return el;
   };
-  const t = result.totals;
-  const good = t.failed === 0 && !result.pageErrors.length && !result.harnessError;
-  add('h1', result.harnessError ? 'Harness error' : `${good ? 'PASS' : 'FAIL'}: ${t.passed}/${t.tests} tests`);
-  if (result.harnessError) add('pre', result.harnessError, 'bad');
-  for (const r of result.tests) {
-    const n = r.normal ? `${r.normal.ok ? 'pass' : 'FAIL'} ${r.normal.ms.toFixed(0)} ms` : '-';
-    const b = r.broken ? `${r.broken.ok ? 'passed (bad)' : 'failed (good)'} ${r.broken.ms.toFixed(0)} ms` : '-';
-    add('div', `${r.ok ? 'ok  ' : 'FAIL'} ${r.name}   normal: ${n}   break: ${b}${r.failure ? '   -- ' + r.failure : ''}`, r.ok ? 'ok' : 'bad');
-  }
-  for (const e of result.pageErrors) add('div', `page error: ${e}`, 'bad');
-  add('div', `${result.ms.toFixed(0)} ms in page; result ${posted ? 'posted to helper' : 'not posted (no helper)'}`);
-  add('h2', 'JSON');
-  add('pre', JSON.stringify(result, null, 2));
+  const runs = result.tests.reduce((n, t) => n + t.runs.length, 0);
+  add('h1', 'Done');
+  add('div', `${result.tests.length} tests, ${runs} runs, ${result.late.length} late errors${result.stopped ? '; stopped: ' + result.stopped : ''}`);
+  add('div', `${result.ms.toFixed(0)} ms in page; facts ${posted ? 'posted to the helper (it judges)' : 'not posted (no helper)'}`);
 }
 
 /** Entry point for tests/runner.html. */
 export async function main() {
-  enableTestMode();
   const t0 = performance.now();
-  const params = new URLSearchParams(location.search);
-  const filter = params.get('filter') || '';
-  const token = params.get('token') || '';
-  const suite = params.get('suite') || 'index.js';
-  const rto = Number(params.get('rto')) || RUN_TIMEOUT_MS;
+  plan = await (await realFetch('/harness/plan')).json();
+  installTimers();
+  installGpu();
+  if (!off('uncaught')) {
+    addEventListener('error', (ev) => charge('uncaught', `uncaught error: ${ev.message || describeError(ev.error)}`));
+    addEventListener('unhandledrejection', (ev) => charge('uncaught', `unhandled rejection: ${describeError(ev.reason)}`));
+  }
 
-  const post = async (path, obj) => {
-    try {
-      const r = await fetch(path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Polaris-Token': token },
-        body: JSON.stringify(obj),
-      });
-      return r.ok;
-    } catch {
-      return false;
-    }
-  };
-
-  addEventListener('error', (ev) => recordError(`uncaught error: ${ev.message || describeError(ev.error)}`));
-  addEventListener('unhandledrejection', (ev) => recordError(`unhandled rejection: ${describeError(ev.reason)}`));
-
-  let gpuState = null;
-  let gpuDevice = null;
-  let destroying = false;
-  const ctx = makeCtx({
-    gpu() {
-      gpuState ||= (async () => {
-        if (!navigator.gpu) throw new HarnessError('navigator.gpu is not available');
-        const adapter = await navigator.gpu.requestAdapter();
-        if (!adapter) throw new HarnessError('no WebGPU adapter');
-        const device = await adapter.requestDevice();
-        gpuDevice = device;
-        if (!hbroken('gpu-errors')) {
-          device.addEventListener('uncapturederror', (ev) => recordError(`GPU uncaptured error: ${ev.error && ev.error.message}`));
-          device.lost.then((info) => {
-            if (!destroying) recordError(`GPU device lost (${info.reason}): ${info.message}`);
-          });
-        }
-        return { adapter, device };
-      })();
-      return gpuState;
-    },
-    async flushGpu() {
-      if (gpuDevice) {
-        try { await gpuDevice.queue.onSubmittedWorkDone(); } catch { /* device gone: already recorded */ }
+  const { files, found } = await loadFiles();
+  const needle = plan.filter.toLowerCase();
+  const entries = [];
+  let stopped = null;
+  for (const { file, test } of found) {
+    const malformed = malformedReason(test);
+    const name = test && typeof test.name === 'string' ? test.name : String(test && test.name);
+    if (needle && !name.toLowerCase().includes(needle)) continue;
+    const entry = { file, name, break: test && typeof test.break === 'string' ? test.break : '', malformed, runs: [] };
+    entries.push(entry);
+    if (malformed) continue;
+    await post('/progress', { name });
+    for (const [kind, brk] of [['normal', null], ['broken', entry.break], ['normal', null]]) {
+      const run = await doRun(test, kind, brk);
+      entry.runs.push(run);
+      if (run.timedOut) {
+        stopped = `timed out after ${plan.runTimeoutMs} ms in the ${kind} run of "${name}"`;
+        break;
       }
-    },
-  });
-
-  const result = {
-    schema: 2,
-    filter,
-    suite,
-    userAgent: navigator.userAgent,
-    harnessError: null,
-    pageErrors: [],
-    skipped: 0,
-    totals: { tests: 0, passed: 0, failed: 0 }, // for display only; the helper recomputes
-    tests: [],
-    ms: 0,
-  };
-
-  try {
-    const { skipped } = await runAll(filter, ctx, {
-      suite,
-      results: result.tests,
-      timeoutMs: rto,
-      onStart: hbroken('progress') ? null : (index, name) => post('/progress', { index, name, phase: 'start' }),
-    });
-    result.skipped = skipped;
-  } catch (e) {
-    result.harnessError = describeError(e);
+    }
+    if (stopped) break;
   }
-  await settle(ctx);
-  if (gpuDevice) {
-    destroying = true;
-    try { gpuDevice.destroy(); } catch { /* already gone */ }
-  }
-  result.pageErrors = errorLog.filter((e) => !e.charged).map((e) => e.msg);
-  result.totals.tests = result.tests.length;
-  result.totals.passed = result.tests.filter((r) => r.ok).length;
-  result.totals.failed = result.totals.tests - result.totals.passed;
-  result.ms = performance.now() - t0;
 
+  phase = 'after';
+  if (!off('late-window')) {
+    await new Promise((resolve) => origSetTimeout(resolve, plan.lateMs));
+    await gpuFlushAll();
+    await turn();
+    await turn();
+  }
+  const result = { files, tests: entries, late: late.slice(), stopped, ms: performance.now() - t0 };
   const posted = await post('/result', result);
   show(result, posted);
-  const good = !result.harnessError && result.totals.failed === 0 && result.pageErrors.length === 0;
-  document.title = result.harnessError ? 'harness error' : (good ? 'PASS' : 'FAIL');
+  document.title = 'done';
   document.body.dataset.state = 'done';
   return result;
 }

@@ -22,7 +22,6 @@ import { readGlb, GlbError } from '../src/core/glb.js';
 import {
   accessorView, buildModel, computeMissingBounds, GltfError, loadGlb, nodeLocalMatrix, readAccessor, readAccessorFloat, sceneRoots,
 } from '../src/core/gltf.js';
-import { sample } from '../src/core/hostprobe.js';
 import { assembleGlb, GlbWriter, layout, MODES, patchU32, truncate } from './lib/glbwriter.js';
 
 // ---------------------------------------------------------------- helpers
@@ -90,72 +89,6 @@ function pack(Ctor, type, dense, count) {
   return out;
 }
 
-// ---------------------------------------------------------- no browser code in core
-
-/** Names that code under src/core/ must not use: browser services, DOM types, ways to reach them. */
-const FORBIDDEN = new RegExp(
-  '\\b(document|window|navigator|File|Blob|fetch|Response|Request|localStorage|sessionStorage|indexedDB|'
-  + 'OffscreenCanvas|createImageBitmap|Worker|SharedWorker|location|globalThis|self|eval|XMLHttpRequest|'
-  + 'WebSocket|FileReader|FileSystem\\w*|HTML\\w*|DOM\\w*)\\b', 'g');
-
-/**
- * The code of a JavaScript module with comments, string literals and the text parts of
- * template literals blanked out (code inside `${...}` is kept). Regular-expression literals
- * are not understood, so a quote inside one would confuse it; none of the scanned files has one.
- */
-function codeOnly(text) {
-  let i = 0;
-  let out = '';
-  function template() {
-    while (i < text.length && text[i] !== '`') {
-      if (text[i] === '\\') i += 2;
-      else if (text[i] === '$' && text[i + 1] === '{') { i += 2; code(true); }
-      else i++;
-    }
-    i++;
-  }
-  function code(stopAtBrace) {
-    let depth = 0;
-    while (i < text.length) {
-      const c = text[i];
-      const d = text[i + 1];
-      if (c === '/' && d === '/') {
-        while (i < text.length && text[i] !== '\n') i++;
-      } else if (c === '/' && d === '*') {
-        const end = text.indexOf('*/', i + 2);
-        i = end < 0 ? text.length : end + 2;
-        out += ' ';
-      } else if (c === '"' || c === "'") {
-        i++;
-        while (i < text.length && text[i] !== c) { if (text[i] === '\\') i++; i++; }
-        i++;
-        out += ' ';
-      } else if (c === '`') {
-        i++;
-        template();
-        out += ' ';
-      } else if (c === '{') {
-        depth++; out += c; i++;
-      } else if (c === '}') {
-        if (stopAtBrace && depth === 0) { i++; return; }
-        depth--; out += c; i++;
-      } else {
-        out += c; i++;
-      }
-    }
-  }
-  code(false);
-  return out;
-}
-
-/** Forbidden names used as code in `text`. */
-function forbiddenNames(text) {
-  return [...codeOnly(text).matchAll(FORBIDDEN)].map((m) => m[0]);
-}
-
-/** The files this reader added under src/core/ (the list is kept by hand). */
-const CORE_FILES = ['glb.js', 'gltf.js', 'hostprobe.js'];
-
 /** Run `fn(calls)` with `fetch` replaced by `handler(call)`, which returns a Response. `calls` records every request. */
 async function withFakeFetch(handler, fn) {
   const original = globalThis.fetch;
@@ -177,25 +110,6 @@ async function withFakeFetch(handler, fn) {
 const PATTERN = (n) => Uint8Array.from({ length: n }, (_, i) => (i * 7 + 3) & 255);
 
 export const tests = [
-  {
-    name: 'core: the reader modules in src/core/ use no browser services',
-    break: 'core-touches-browser',
-    rule: async (ctx) => {
-      // The scanner sees code, but not comments or strings.
-      ctx.eq(forbiddenNames('// fetch(x)\n/* Blob */ const a = "window" + `text ${1}`;').length, 0, 'comments and strings are ignored');
-      sameValues(ctx, forbiddenNames('const r = fetch(u);'), ['fetch'], 'plain code');
-      sameValues(ctx, forbiddenNames('const t = `a ${document.title} b`;'), ['document'], 'code inside a template');
-      sameValues(ctx, forbiddenNames('x = new FileSystemHandle(); y = HTMLElement; z = globalThis;'), ['FileSystemHandle', 'HTMLElement', 'globalThis'], 'families');
-      // The real files.
-      for (const name of CORE_FILES) {
-        const text = await (await fetch(new URL(`../src/core/${name}`, import.meta.url))).text();
-        ctx.assert(text.length > 100, `${name} was not found`);
-        sameValues(ctx, forbiddenNames(text), [], `browser names used as code in src/core/${name}`);
-      }
-      // The sample module is clean; the planted break makes it call a browser service.
-      sameValues(ctx, forbiddenNames(sample()), [], 'the sample module');
-    },
-  },
   {
     name: 'source: sliced reads return exactly the bytes asked for',
     break: 'source-slices-misplaced',

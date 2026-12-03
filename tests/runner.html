@@ -40,7 +40,7 @@ limitations under the License.
       await fetch('/result', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Polaris-Token': new URLSearchParams(location.search).get('token') || '' },
-        body: JSON.stringify({ schema: 2, harnessError: message, pageErrors: [], tests: [], totals: { tests: 0, passed: 0, failed: 0 }, ms: 0 }),
+        body: JSON.stringify({ files: [], tests: [], late: [], stopped: 'the runner failed to start or crashed: ' + message, ms: 0 }),
       });
     } catch { /* no helper */ }
   }

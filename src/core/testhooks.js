@@ -16,41 +16,18 @@
 //
 // A test names one "break": a deliberate defect that production code can
 // introduce at a marked place by asking `isBroken('<name>')`. The test runner
-// runs every rule once normally (must pass) and once with its break switched
-// on (must fail), so a rule that cannot fail is caught.
+// runs every rule three times: normally, with its break on, and normally again.
 //
-// This module is inert in the viewer. The viewer never calls `enableTestMode`,
-// so `isBroken` is a cheap `false` there. Only tests/runner.js enables test
-// mode; the decision does not depend on the page URL (and so not on its case).
+// This module is inert in the viewer: nothing there calls `_beginRun`, so
+// `isBroken` is a cheap `false`. Only tests/runner.js calls `_beginRun` and
+// `_endRun`. Breaks do not nest.
 //
-// Every `isBroken(name)` call that returns true is recorded for the runs in
-// progress. The runner uses that record to prove that a rule really looked at
-// its own break before failing.
+// Every time `isBroken(name)` answers true, the module records which file asked
+// (the immediate caller). The helper (tools/helper.py) uses that record to show
+// that the break was checked by code under src/, not by the test itself.
 
-let enabled = false;
-let legacyUrlCheck = false; // used only by the harness self-check to switch a fix off
-const active = new Set();
-const collectors = [];
-
-/** Called once by tests/runner.js. Nothing else may call it. */
-export function enableTestMode() {
-  enabled = true;
-}
-
-/** Harness self-check only: go back to deciding "test page" by URL (the old, broken way). */
-export function _legacyUrlCheck(on) {
-  legacyUrlCheck = !!on;
-}
-
-function testMode() {
-  if (!enabled) return false;
-  if (!legacyUrlCheck) return true;
-  try {
-    return /\/tests\/[^/]*$/.test(location.pathname);
-  } catch {
-    return false;
-  }
-}
+let active = null; // the break that is on, or null
+let hits = new Map(); // "name|path" -> { name, from }
 
 /**
  * Production code calls this at a planted-break site, for example
@@ -59,38 +36,28 @@ function testMode() {
  * @returns {boolean}
  */
 export function isBroken(name) {
-  if (active.size === 0 || !active.has(name) || !testMode()) return false;
-  for (const hits of collectors) hits.add(name);
+  if (active === null || name !== active) return false;
+  // Line 0 is "Error", line 1 is this function, line 2 is whoever called it.
+  const line = String(new Error().stack).split('\n')[2] || '';
+  const m = /(https?:\/\/[^\s)]+?):\d+:\d+\)?\s*$/.exec(line);
+  let from = null;
+  if (m) {
+    try { from = new URL(m[1]).pathname; } catch { from = null; }
+  }
+  hits.set(`${name}|${from}`, { name, from });
   return true;
 }
 
-/**
- * Run `fn` (sync or async) with break `name` switched on (or none when `name`
- * is null), then switch it off again. Breaks nest: breaks already on stay on.
- * Resolves to `{ ok, error, hits }`: whether `fn` completed, what it threw, and
- * the set of break names that `isBroken` answered true to meanwhile.
- * Throws (it does not return) if the break cannot be switched on, so a runner
- * problem is never mistaken for a rule failure.
- * @param {string | null} name
- * @param {() => unknown} fn
- * @returns {Promise<{ ok: boolean, error: unknown, hits: Set<string> }>}
- */
-export async function runWithBreak(name, fn) {
-  if (name !== null && !testMode()) throw new Error('test mode is not enabled on this page');
-  const hits = new Set();
-  collectors.push(hits);
-  const added = name !== null && !active.has(name);
-  if (name !== null) active.add(name);
-  let ok = true;
-  let error = null;
-  try {
-    await fn();
-  } catch (e) {
-    ok = false;
-    error = e;
-  } finally {
-    if (added) active.delete(name);
-    collectors.splice(collectors.indexOf(hits), 1);
-  }
-  return { ok, error, hits };
+/** Runner only: switch break `name` (or none, when null) on and forget earlier hits. */
+export function _beginRun(name) {
+  active = name;
+  hits = new Map();
+}
+
+/** Runner only: switch the break off and return the hits as `[{ name, from }]`. */
+export function _endRun() {
+  const out = [...hits.values()];
+  active = null;
+  hits = new Map();
+  return out;
 }
