@@ -40,6 +40,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import http.client
+import io
 import importlib.util
 import os
 import pathlib
@@ -47,6 +48,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -292,6 +294,174 @@ def run_serve_dirs(work, off_name):
         server.server_close()
 
 
+BOTH = {'chrome': r'\\host\fake\chrome.exe', 'edge': r'\\host\fake\msedge.exe'}
+
+
+def busy_ports(count):
+    """Occupy `count` consecutive local ports the way any ordinary Python web server does.
+
+    Returns (base, holders) where base .. base+count-1 are busy and base+count is free, or raises.
+    """
+    for _ in range(200):
+        base = 20000 + secrets.randbelow(30000)
+        holders = []
+        try:
+            for p in range(base, base + count):
+                holders.append(helper.ThreadingHTTPServer(('127.0.0.1', p), helper.BaseHTTPRequestHandler))  # standard class: asks for address reuse
+            with socket.socket() as probe_sock:  # the port after the block must be free for the fallback
+                probe_sock.bind(('127.0.0.1', base + count))
+            return base, holders
+        except OSError:
+            for h in holders:
+                h.server_close()
+    raise helper.HarnessError('no block of free local ports found')
+
+
+def run_port_exclusive(work, off_name):
+    """A second server asks for a port that another server already holds: refused, or does it share it?"""
+    root = make_root(work, 'port-excl-' + (off_name or 'on'), {'index.html': 'i'})
+    base, holders = busy_ports(1)
+    second = None
+    try:
+        with switched(off_name):
+            try:
+                second, _ = helper.start_serve(root, None, base)
+                return 'shared'
+            except OSError:
+                return 'refused'
+    finally:
+        if second is not None:
+            second.shutdown()
+            second.server_close()
+        for h in holders:
+            h.server_close()
+
+
+def run_fallback(work, off_name, busy, tries=helper.PORT_TRIES):
+    """Ask for a port whose first `busy` neighbours are held: which port did `serve` get?"""
+    root = make_root(work, f'fallback-{busy}-{off_name or "on"}', {'index.html': 'i'})
+    base, holders = busy_ports(busy)
+    got = None
+    try:
+        with switched(off_name):
+            try:
+                got, actual, tried = helper.start_serve_fallback(lambda p: helper.start_serve(root, None, p), base, tries)
+            except OSError:
+                return 'error'
+            if actual in range(base, base + busy + 1):
+                return f'next +{actual - base} after {len(tried)} busy'
+            return 'random' if actual > 0 else 'port 0'
+    finally:
+        if got is not None:
+            got.shutdown()
+            got.server_close()
+        for h in holders:
+            h.server_close()
+
+
+def run_port_next(work, off_name):
+    return run_fallback(work, off_name, 2)
+
+
+def run_port_random(work, off_name):
+    return run_fallback(work, off_name, 3, tries=3)
+
+
+def pick(pref, off_name, installed=BOTH):
+    with switched(off_name):
+        return helper.choose_browser(pref, lambda n: installed.get(n))[0]
+
+
+def run_browser_order(work, off_name):
+    return pick('auto', off_name)
+
+
+def run_browser_switch(work, off_name):
+    return pick('edge', off_name)
+
+
+def run_browser_default(work, off_name):
+    return pick('default', off_name)
+
+
+def run_browser_none(work, off_name):
+    """Control: nothing installed, so every choice but a missing named browser is the default browser."""
+    return ' '.join(pick(p, off_name, {}) for p in helper.BROWSER_CHOICES)
+
+
+def run_browser_only_edge(work, off_name):
+    """Control: only Edge installed: auto finds it; asking for Chrome falls back to the default browser."""
+    only = {'edge': BOTH['edge']}
+    return f"{pick('auto', off_name, only)} {pick('chrome', off_name, only)}"
+
+
+def run_browser_registry(work, off_name):
+    """No standard place has the browser; App Paths names it (and the file exists)."""
+    reg = BOTH['chrome']
+    with switched(off_name):
+        found = helper.find_browser('chrome', env={}, isfile=lambda p: p == reg, registry=lambda exe: reg)
+    return 'found' if found == reg else 'missing'
+
+
+def run_browser_standard(work, off_name):
+    """Control: a browser in a standard place is found, in the order Program Files, x86, LocalAppData; a registry path that is not a file is ignored."""
+    pf = r'\\host\pf'
+    want = pf + r'\Google\Chrome\Application\chrome.exe'
+    env = {'ProgramFiles': pf, 'LocalAppData': r'\\host\local'}
+    got = helper.find_browser('chrome', env=env, isfile=lambda p: p == want, registry=lambda exe: None)
+    ghost = helper.find_browser('edge', env={}, isfile=lambda p: False, registry=lambda exe: r'\\host\gone\msedge.exe')
+    return f'{"found" if got == want else "missing"} {ghost}'
+
+
+def run_serve_session(work, off_name, no_open, browser='auto', installed=BOTH):
+    """serve_session with a recording opener: what was opened, and what did it print?"""
+    root = make_root(work, 'session-' + (off_name or 'on'), {'index.html': 'i'})
+    opened = []
+    out = io.StringIO()
+    old_sigint = signal.getsignal(signal.SIGINT)  # serve_session ends by ignoring Ctrl-C, as a one-shot command does
+    try:
+        with switched(off_name), contextlib.redirect_stdout(out):
+            helper.serve_session(root, None, 0, browser, no_open,
+                                 opener=lambda path, url: opened.append((path, url)) or True,
+                                 find=lambda n: installed.get(n), wait=lambda: None)
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
+    return opened, out.getvalue()
+
+
+def run_serve_open(work, off_name):
+    opened, _ = run_serve_session(work, off_name, True)
+    return f'opened {len(opened)}'
+
+
+def run_serve_open_control(work, off_name):
+    """Control: without --no-open the opener gets Chrome's path and the printed 127.0.0.1 address once; the line is printed."""
+    opened, text = run_serve_session(work, off_name, False)
+    if len(opened) != 1:
+        return f'opened {len(opened)}'
+    path, url = opened[0]
+    m = re.fullmatch(r'http://127\.0\.0\.1:(\d+)/', url)
+    said = f'Polaris is running at {url} - close this window to stop' in text
+    return f'{"chrome" if path == BOTH["chrome"] else path} {"local" if m else url} {"said" if said else "silent"}'
+
+
+def run_serve_default_open(work, off_name):
+    """Control: no Chrome or Edge installed: the opener gets no path (the default browser) and the page says what is needed."""
+    opened, text = run_serve_session(work, off_name, False, installed={})
+    return f'{[p for p, _ in opened]} {"warned" if "WebGPU browser" in text else "silent"}'
+
+
+def run_serve_local_only(work, off_name):
+    """Control: `serve` listens on 127.0.0.1 only."""
+    root = make_root(work, 'local-' + (off_name or 'on'), {'index.html': 'i'})
+    server, port = helper.start_serve(root)
+    try:
+        return server.server_address[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def run_pool(tasks, parallel):
     """Run callables on a thread pool; results in order. On Ctrl-C the queued tasks are dropped."""
     pool = concurrent.futures.ThreadPoolExecutor(parallel)
@@ -350,6 +520,25 @@ probe('normal-twice', 'normal-twice', (1, ['second normal run failed: threw: sec
 probe('plan-check', 'plan-check', 'harness error: result does not cover tests/b.test.js', 'judged exit 0', run=run_plan_check)
 probe('not-run', 'not-run', 'judged exit 1', 'judged exit 0', run=run_not_run)
 probe('serve-dirs', 'serve-dirs', '200 200 200 200 403 403 403', '200 403 403 200 200 403 403', run=run_serve_dirs)
+probe('port-exclusive', 'port-exclusive', 'refused', 'shared', run=run_port_exclusive)
+probe('port-fallback', 'port-fallback', 'next +2 after 2 busy', 'random', run=run_port_next)
+probe('port-random', 'port-random', 'random', 'error', run=run_port_random)
+probe('browser-order', 'browser-order', 'chrome', 'edge', run=run_browser_order)
+probe('browser-switch', 'browser-switch', 'edge', 'chrome', run=run_browser_switch)
+probe('browser-default', 'browser-default', 'default', 'chrome', run=run_browser_default)
+probe('browser-registry', 'browser-registry', 'found', 'missing', run=run_browser_registry)
+probe('serve-open', 'serve-open', 'opened 0', 'opened 1', run=run_serve_open)
+probe('browser-none', None, 'default default default default', run=run_browser_none,
+      note='control: nothing installed gives the default browser, also for a named one')
+probe('browser-only-edge', None, 'edge default', run=run_browser_only_edge,
+      note='control: only Edge installed')
+probe('browser-standard', None, 'found None', run=run_browser_standard,
+      note='control: standard places, and a registry path that is not a file is ignored')
+probe('serve-open-control', None, 'chrome local said', run=run_serve_open_control,
+      note='control: Chrome opened once on the printed 127.0.0.1 address')
+probe('serve-default-open', None, '[None] warned', run=run_serve_default_open,
+      note='control: no Chrome or Edge: the default browser, with a hint')
+probe('serve-local-only', None, '127.0.0.1', run=run_serve_local_only, note='control: loopback only')
 probe('cancel-futures', 'cancel-futures', 'dropped', 'drained', run=run_cancel)
 # Both listeners are proven: an error (queueMicrotask) and a rejection. Losing either one fails phase A.
 probe('uncaught', 'uncaught',

@@ -19,11 +19,14 @@ Windows only. Python standard library only. Always run it isolated:
     python -I tools/helper.py test [--filter TEXT] [--timeout S] [--run-timeout S]
                                    [--chrome PATH] [--keep-open]
     python -I tools/helper.py serve [--file PATH.glb] [--port N] [--no-open]
+                                    [--browser auto|default|chrome|edge]
     python -I tools/selfcheck.py [--only ID[,ID...]]
 
 `serve` is for the owner: it serves index.html, stats.html and src/ of the repository on
-127.0.0.1, maps --file to the one URL /file, opens the default browser on the viewer and
-runs until Ctrl-C. It starts no browser of its own and no other process.
+127.0.0.1 (port 8080, else the next few, else a random one), maps --file to the one URL
+/file, opens Chrome, else Edge, else the default browser on the viewer (--browser overrides)
+and runs until Ctrl-C. The browser is opened through the standard library, outside any job,
+so it outlives the server; the helper starts no other process and ends none.
 
 `test` checks the code under src/core/ for browser services, serves the allow-listed
 folders of the repository (src/, tests/) on 127.0.0.1 (random port), starts Chrome
@@ -156,6 +159,14 @@ SWITCHES = {
     'cancel-futures': 'Ctrl-C in selfcheck starts no queued probe (selfcheck.py)',
     'not-run': 'a test that did not run, without --filter, fails the run',
     'serve-dirs': '`serve` serves only index.html, stats.html and src/',
+    'port-exclusive': 'a port that is already in use is refused, never shared (Windows address reuse)',
+    'port-fallback': '`serve` tries the next ports when 8080 is busy',
+    'port-random': '`serve` falls back to a random port when all the tried ports are busy',
+    'browser-order': 'auto: Chrome before Edge',
+    'browser-switch': '--browser chrome|edge opens that browser',
+    'browser-default': '--browser default opens the default browser, whatever is installed',
+    'browser-registry': 'a browser that is not in a standard place is found through App Paths',
+    'serve-open': '`serve` opens the viewer address, unless --no-open',
 }
 
 
@@ -539,6 +550,12 @@ def _make_handler(root, posts, gets, file_map, allow_dirs, allow_files):
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):
+        # HTTPServer asks for address reuse. On Windows that lets a second server bind a port
+        # that is already in use and take its connections, so a busy port would never look busy.
+        self.allow_reuse_address = off('port-exclusive')
+        super().server_bind()
 
     def handle_error(self, request, client_address):
         # Chrome closing a connection (or being ended) is normal, not an error.
@@ -1090,6 +1107,18 @@ def cmd_test(args):
 
 # ------------------------------------------------------------------- `serve`
 
+DEFAULT_PORT = 8080
+PORT_TRIES = 5  # 8080 .. 8084, then a random port
+BROWSER_CHOICES = ('auto', 'default', 'chrome', 'edge')
+
+# name -> (App Paths key, standard place below a Program Files / LocalAppData folder)
+BROWSERS = {
+    'chrome': ('chrome.exe', ('Google', 'Chrome', 'Application', 'chrome.exe')),
+    'edge': ('msedge.exe', ('Microsoft', 'Edge', 'Application', 'msedge.exe')),
+}
+APP_PATHS_KEY = 'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\'
+
+
 def serve_policy():
     """(allow_dirs, allow_files) of `serve`. Switched off, it falls back to the folders of `test`."""
     return (ALLOW_DIRS, ()) if off('serve-dirs') else (SERVE_DIRS, SERVE_FILES)
@@ -1104,6 +1133,127 @@ def start_serve(root, file_path=None, port=0):
     return serve_root(str(root), file_map=file_map, allow_dirs=dirs, allow_files=files, port=port)
 
 
+def start_serve_fallback(start, port=DEFAULT_PORT, tries=PORT_TRIES):
+    """Call `start(port)` for `port`, then the next ports (`tries` in all), then for a random port (0).
+
+    `start(p)` returns (server, port) or raises OSError when `p` cannot be used. A `port` of 0 means
+    a random port at once. Returns (server, port, tried) where `tried` lists the busy ports.
+    """
+    tried = []
+    ports = [] if port == 0 else [p for p in range(port, port + max(tries, 1)) if p <= 65535]
+    if off('port-fallback'):
+        ports = ports[:1]
+    if not off('port-random') or not ports:
+        ports.append(0)
+    last = None
+    for p in ports:
+        try:
+            server, actual = start(p)
+            return server, actual, tried
+        except OSError as e:
+            last = e
+            tried.append(p)
+    raise last
+
+
+def read_app_path(exe):
+    """The default value of HKLM or HKCU ...\\App Paths\\<exe>, read-only; None when there is none."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(hive, APP_PATHS_KEY + exe, 0, winreg.KEY_READ) as key:
+                value, _ = winreg.QueryValueEx(key, '')
+        except OSError:
+            continue
+        value = os.path.expandvars(str(value).strip().strip('"'))
+        if value:
+            return value
+    return None
+
+
+def find_browser(name, env=None, isfile=os.path.isfile, registry=read_app_path):
+    """Path of the browser `name` ('chrome' or 'edge'): standard places first, then App Paths. Else None."""
+    env = os.environ if env is None else env
+    exe, parts = BROWSERS[name]
+    for var in ('ProgramFiles', 'ProgramFiles(x86)', 'LocalAppData'):
+        if env.get(var) and isfile(os.path.join(env[var], *parts)):
+            return os.path.join(env[var], *parts)
+    if not off('browser-registry'):
+        found = registry(exe)
+        if found and isfile(found):
+            return found
+    return None
+
+
+def choose_browser(pref='auto', find=find_browser):
+    """(name, path) of the browser to open, or ('default', None) for the system default browser.
+
+    auto: Chrome, else Edge, else the default browser. 'chrome' or 'edge': that one, or the
+    default browser (None path) when it is not installed. 'default': always the default browser.
+    """
+    if pref == 'default' and not off('browser-default'):
+        return 'default', None
+    if pref in ('chrome', 'edge') and not off('browser-switch'):
+        order = [pref]
+    else:
+        order = ['chrome', 'edge']
+        if off('browser-order'):
+            order.reverse()
+    for name in order:
+        path = find(name)
+        if path:
+            return name, path
+    return 'default', None
+
+
+def open_in_browser(path, url):
+    """Open `url` in the browser at `path`, or in the default browser when `path` is None. True if started."""
+    if path is None:
+        return webbrowser.open(url)
+    return webbrowser.BackgroundBrowser(path).open(url)
+
+
+def serve_session(root, file_path=None, port=DEFAULT_PORT, browser='auto', no_open=False,
+                  opener=open_in_browser, find=find_browser, wait=None):
+    """Start the server, print the address, open the browser, wait until `wait()` returns, stop.
+
+    `opener(path_or_None, url)` and `find(name)` are passed in so that tests open no browser.
+    The default `wait` sleeps until Ctrl-C.
+    """
+    try:
+        server, actual, tried = start_serve_fallback(lambda p: start_serve(root, file_path, p), port)
+    except OSError as e:
+        raise HarnessError(f'could not listen on 127.0.0.1: {e}')
+    url = f'http://127.0.0.1:{actual}/' + ('?file=/file' if file_path else '')
+    try:
+        if tried:
+            say('Port ' + ', '.join(str(p) for p in tried) + ' is in use; using ' + str(actual) + ' instead.')
+        say(f'Polaris is running at {url} - close this window to stop (or press Ctrl-C).')
+        if not no_open or off('serve-open'):
+            name, path = choose_browser(browser, find)
+            if name == 'default':
+                say('Opening your default browser. Polaris needs a WebGPU browser: current Chrome or Edge.')
+            else:
+                say(f'Opening {name}.')
+            if not opener(path, url):
+                warn('could not open a browser; open the address above yourself')
+        if wait is None:
+            while True:
+                time.sleep(0.2)
+        else:
+            wait()
+    except KeyboardInterrupt:
+        say('stopped')
+    finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        server.shutdown()
+        server.server_close()
+    return EXIT_OK
+
+
 def cmd_serve(args):
     root = repo_root()
     file_path = None
@@ -1113,25 +1263,7 @@ def cmd_serve(args):
             raise HarnessError(f'--file is not a regular file: {args.file}')
     if not (root / 'index.html').is_file():
         warn('index.html does not exist yet: the viewer is not built')
-    try:
-        server, port = start_serve(root, file_path, args.port)
-    except OSError as e:
-        raise HarnessError(f'could not listen on 127.0.0.1:{args.port}: {e}')
-    url = f'http://127.0.0.1:{port}/' + ('?file=/file' if file_path else '')
-    try:
-        say(f'Polaris viewer: {url}')
-        say('Press Ctrl-C to stop.')
-        if not args.no_open and not webbrowser.open(url):
-            warn('could not open a browser; open the address above yourself')
-        while True:
-            time.sleep(0.2)
-    except KeyboardInterrupt:
-        say('stopped')
-    finally:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        server.shutdown()
-        server.server_close()
-    return EXIT_OK
+    return serve_session(root, file_path, args.port, args.browser, args.no_open)
 
 
 # ---------------------------------------------------------------------- main
@@ -1151,11 +1283,13 @@ def _build_parser():
                    help='open a visible Chrome window and leave it up after the run, until it is closed')
     p.set_defaults(func=cmd_test)
 
-    p = sub.add_parser('serve', help='serve the viewer and open it in the default browser (for the owner)')
+    p = sub.add_parser('serve', help='serve the viewer and open it in a browser (for the owner)')
     p.add_argument('--file', default=None, help='a .glb file to serve at /file; the viewer opens it')
-    p.add_argument('--port', type=int, default=0, choices=range(0, 65536), metavar='N',
-                   help='port on 127.0.0.1 (default: a random free port)')
+    p.add_argument('--port', type=int, default=DEFAULT_PORT, choices=range(0, 65536), metavar='N',
+                   help=f'port on 127.0.0.1 (default {DEFAULT_PORT}; when busy the next few, then a random one; 0 = random)')
     p.add_argument('--no-open', action='store_true', help='print the address but do not open a browser')
+    p.add_argument('--browser', default='auto', choices=BROWSER_CHOICES,
+                   help='auto (default): Chrome, else Edge, else the default browser')
     p.set_defaults(func=cmd_serve)
 
     return parser
