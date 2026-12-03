@@ -49,7 +49,7 @@ struct Frame {
   sky: vec4f,     // xyz: sky colour (linear), w: sky illuminance (lux)
   look: vec4f,    // x: exposure
   view: vec4f,    // x, y: viewport size in pixels
-  info: vec4u,    // x: work items, y: cull workgroups, z: list capacity, w: compaction order mode
+  info: vec4u,    // x: work items, y: cull workgroups, z: list capacity, w: cull flags and dispatch width (see cull.wgsl)
 }
 
 /** The node's 3x4 world matrix applied to a local point. */

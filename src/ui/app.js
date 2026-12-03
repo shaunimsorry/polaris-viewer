@@ -19,7 +19,7 @@
 import { requestGpu, NoWebGpuError, TimestampRing } from '../platform/gpu.js';
 import { loadShaders } from '../platform/shaders.js';
 import { createCanvasTarget } from '../platform/canvas.js';
-import { wireFileInputs, fileParameter } from '../platform/files.js';
+import { wireFileInputs, fileParameter, checkFileUrl } from '../platform/files.js';
 import { wireOrbit } from '../platform/input.js';
 import { openSource } from '../platform/source.js';
 import { loadGlb } from '../core/gltf.js';
@@ -44,6 +44,16 @@ function showMessage(title, lines, bad = false) {
 }
 const hideMessage = () => { $('message').style.display = 'none'; };
 
+/** Lines in the warning box (bottom left): a software GPU, GPU errors. Each text once, at most 4. */
+const notices = [];
+function addNotice(text) {
+  if (notices.includes(text) || notices.length >= 4) return;
+  notices.push(text);
+  const w = $('warn');
+  w.textContent = notices.join('\n');
+  w.style.display = 'block';
+}
+
 function toggle(button, panel, on) {
   button.addEventListener('click', () => {
     const show = panel.style.display === 'none' || panel.style.display === '';
@@ -61,18 +71,38 @@ function phaseText(p) {
   ].join('\n');
 }
 
-/** Open a File or a URL: read, parse, build the model, upload, draw the first frame. Returns the phase times. */
+let openCount = 0; // each open takes a number; an open that is no longer the latest stops what it was doing
+
+/**
+ * Open a File or a URL: read, parse, build the model, upload, draw the first frame. Returns the
+ * phase times. A newer open replaces one that is still running (the engine finishes the load it
+ * has begun, then loads the newer file); a URL must be on this page's own origin.
+ */
 async function openInput(input, label) {
   const frame = app.frame;
+  const mine = ++openCount;
+  const latest = () => mine === openCount;
   const t0 = performance.now();
   hideMessage();
+  if (typeof input === 'string') {
+    const checked = checkFileUrl(input);
+    if (checked.error) {
+      const shown = input.length > 200 ? `${input.slice(0, 200)}...` : input;
+      $('title').textContent = 'Not opening that address';
+      showMessage('Not opening that address', [shown, checked.error], true);
+      throw new Error(checked.error);
+    }
+    input = checked.url;
+  }
   $('title').textContent = `Opening ${label}...`;
   try {
     const source = await openSource(input);
     const { model, glb, bin, phases } = await loadGlb(source, { readBin: true });
+    if (!latest()) throw new Error('replaced by a newer open');
     const tLoaded = performance.now();
     const marks = {};
     const info = await frame.load(model, bin, (n, ms) => { marks[n] = ms; });
+    if (!latest()) throw new Error('replaced by a newer open');
     const t1 = performance.now();
     frame.renderFrame();
     await frame.whenIdle();
@@ -93,9 +123,11 @@ async function openInput(input, label) {
     if (info.skipped.length) console.warn(`${info.skipped.length} primitive(s) not drawn:`, info.skipped.slice(0, 5));
     return p;
   } catch (e) {
-    app.error = e;
-    $('title').textContent = `Could not open ${label}`;
-    showMessage(`Could not open ${label}`, [e && e.message ? e.message : String(e)], true);
+    if (latest()) { // a failure of an open that was replaced says nothing about the file now shown
+      app.error = e;
+      $('title').textContent = `Could not open ${label}`;
+      showMessage(`Could not open ${label}`, [e && e.message ? e.message : String(e)], true);
+    }
     throw e;
   }
 }
@@ -107,7 +139,7 @@ async function start() {
   toggle($('phasesBtn'), $('phases'));
   let gpu;
   try {
-    gpu = await requestGpu({ preference });
+    gpu = await requestGpu({ preference, onError: (m) => addNotice(`GPU error: ${m}`) });
   } catch (e) {
     const text = e instanceof NoWebGpuError ? e.message : `WebGPU failed: ${e && e.message}`;
     app.error = e;
@@ -119,7 +151,7 @@ async function start() {
   }
   app.gpu = gpu;
   renderGpuPanel(gpuPanel, { gpu, error: null, preference });
-  if (gpu.fallback) { const w = $('warn'); w.textContent = gpu.warnings[0]; w.style.display = 'block'; }
+  if (gpu.fallback) addNotice(gpu.warnings[0]);
   gpu.device.lost.then((info) => { showMessage('The GPU device was lost', [info.message || info.reason, 'Reload the page.'], true); });
 
   const shaders = await loadShaders();

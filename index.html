@@ -35,7 +35,7 @@ limitations under the License.
   #message.bad { border-color: var(--bad); }
   #message h2 { margin: 0 0 8px; font-size: 16px; }
   #message p { margin: 6px 0; }
-  #warn { position: fixed; left: 10px; bottom: 10px; background: var(--panel); border: 1px solid var(--warn); color: var(--warn); border-radius: 6px; padding: 5px 11px; display: none; }
+  #warn { position: fixed; left: 10px; bottom: 10px; white-space: pre-line; max-width: min(720px, 94vw); background: var(--panel); border: 1px solid var(--warn); color: var(--warn); border-radius: 6px; padding: 5px 11px; display: none; }
   #timer, #gpu, #phases { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font: 12px/1.5 ui-monospace, Consolas, monospace; display: none; }
   #timer { right: 10px; bottom: 10px; min-width: 250px; }
   #phases { left: 10px; bottom: 46px; white-space: pre; }
@@ -69,6 +69,7 @@ limitations under the License.
 <div id="phases"></div>
 <div id="timer"></div>
 <div id="gpu"></div>
+<script src="./src/ui/needserver.js"></script>
 <script type="module" src="./src/ui/app.js"></script>
 </body>
 </html>

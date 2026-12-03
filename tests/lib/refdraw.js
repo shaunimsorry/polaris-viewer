@@ -86,7 +86,7 @@ export function referenceDraw(device, shaders, model, bin, frame, target, hidden
   const pipes = { normal: pipeline('back', 'ccw'), mirrored: pipeline('back', 'cw'), both: pipeline('none', 'ccw') };
 
   const frameBuf = device.createBuffer({ size: FRAME_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  device.queue.writeBuffer(frameBuf, 0, packFrame(frame.camera, frame.look, size, { numWork: 0, numWorkgroups: 0, listCap: 0, orderMode: 0 }));
+  device.queue.writeBuffer(frameBuf, 0, packFrame(frame.camera, frame.look, size, { numWork: 0, numWorkgroups: 0, listCap: 0, flags: 0 }));
   const frameGroup = device.createBindGroup({ layout: frameLayout, entries: [{ binding: 0, resource: { buffer: frameBuf } }] });
 
   const msaa = device.createTexture({ size: [size.width, size.height], format: target.format, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });

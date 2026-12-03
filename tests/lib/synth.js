@@ -165,3 +165,13 @@ export function stepScene({ step = 0.02, size = 40, plateFirst = false } = {}) {
   w.scene(plateFirst ? [b, a] : [a, b]);
   return { bytes: w.build() };
 }
+
+/** `count` boxes of one colour in a row along x, `spacing` metres apart, centred on the origin. */
+export function boxRow(count, rgb, { spacing = 2, y = 0.5 } = {}) {
+  const w = new GlbWriter();
+  const mesh = addMesh(w, boxData(), { material: mat(w, rgb) });
+  const nodes = [];
+  for (let i = 0; i < count; i++) nodes.push(w.node({ mesh, translation: [(i - (count - 1) / 2) * spacing, y, 0] }));
+  w.scene(nodes);
+  return w.build();
+}

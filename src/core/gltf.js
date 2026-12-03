@@ -485,7 +485,8 @@ export function buildModel(json, opts = {}) {
   }
 
   // ---- meshes and primitives
-  const env = { accessors, bufferViews, buffers, materialCount: materials.length, extrasOf, extOf, warn };
+  const attributeUsers = new Map(); // bufferView -> accessors used as vertex attributes (only views without a byteStride)
+  const env = { accessors, bufferViews, buffers, materialCount: materials.length, extrasOf, extOf, warn, attributeUsers };
   const rawMeshes = list(json, 'meshes');
   const meshes = new Array(rawMeshes.length);
   let primitiveCount = 0;
@@ -502,6 +503,14 @@ export function buildModel(json, opts = {}) {
       index: i, name: str(m, 'name', 'mesh', i, ''), primitives: prims,
       weights: m.weights === undefined ? null : m.weights, extras: extrasOf(m), extensions: extOf(m),
     };
+  }
+
+  // Two or more attribute accessors in one bufferView need a byteStride there (the specification says so).
+  // Without one they are still read, each tightly packed with its own element size as the stride.
+  for (const [view, users] of attributeUsers) {
+    if (users.size < 2 || isBroken('gltf-shared-view-stride-warning-skipped')) continue;
+    const ids = [...users].slice(0, 4).join(', ');
+    warn(`bufferView ${view} has no byteStride but is used by ${users.size} vertex attribute accessors (${ids}${users.size > 4 ? ', ...' : ''}); the specification requires a byteStride there. Each accessor is read tightly packed, with its element size as the stride`);
   }
 
   // ---- cameras
@@ -736,7 +745,7 @@ function shapesOf(mode, n) {
 }
 
 function buildPrimitive(p, meshIndex, k, env) {
-  const { accessors, bufferViews, buffers, materialCount, extrasOf, extOf, warn } = env;
+  const { accessors, bufferViews, buffers, materialCount, extrasOf, extOf, warn, attributeUsers } = env;
   const where = `mesh ${meshIndex} primitive ${k}`;
   const fail = (code, msg) => { throw new GltfError(code, `${where}: ${msg}`, 'mesh', meshIndex); };
   if (!isObj(p)) fail('type', 'must be an object');
@@ -779,6 +788,10 @@ function buildPrimitive(p, meshIndex, k, env) {
         fail('attribute-count', `${label}attribute ${name} has ${acc.count} elements but ${countOf} has ${count}; all attributes of a primitive must have the same count`);
       }
       checkBuffer(acc, label);
+      if (acc.bufferView >= 0 && bufferViews[acc.bufferView].byteStride === -1) {
+        if (!attributeUsers.has(acc.bufferView)) attributeUsers.set(acc.bufferView, new Set());
+        attributeUsers.get(acc.bufferView).add(idx);
+      }
       // The 4-byte rule for vertex attributes: each element starts on a 4-byte boundary, so offset
       // and stride are multiples of 4. Vertex pulling depends on it. The offset is taken in the
       // whole buffer, because that is where the geometry pool will find it. Not met: the

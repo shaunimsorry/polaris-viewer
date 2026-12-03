@@ -127,12 +127,16 @@ export class GeometryPool {
     this.pending = []; // { epoch, page, offset, bytes }
   }
 
-  /** Make page `pages.length` with at least `bytes` free; throws when pages or size run out. */
-  addPage(bytes) {
+  /**
+   * Make page `pages.length` with at least `bytes` free; throws when pages or size run out. The
+   * page is `wanted` bytes when that is more (never over the page limit), so a run of small
+   * allocations that is known to follow does not need one page each.
+   */
+  addPage(bytes, wanted = 0) {
     if (this.pages.length >= this.maxPages) throw new Error(`geometry pool: all ${this.maxPages} page(s) in use (the device binds at most ${this.maxPages})`);
     const need = Math.ceil(bytes / UNIT) * UNIT;
     if (need > this.pageBytes) throw new Error(`geometry pool: ${need} bytes do not fit one page (${this.pageBytes} bytes)`);
-    const size = Math.min(this.pageBytes, Math.max(need, 1 << 20));
+    const size = Math.min(this.pageBytes, Math.max(need, 1 << 20, isBroken('pool-spill-page-min') ? 0 : Math.ceil(wanted / UNIT) * UNIT));
     const buffer = this.device.createBuffer({
       label: `${this.label} page ${this.pages.length}`,
       size,
@@ -143,14 +147,18 @@ export class GeometryPool {
     return this.pages.length - 1;
   }
 
-  /** Allocate `bytes` (rounded up to 16). @returns {{ page: number, offset: number, bytes: number }} offset in bytes */
-  alloc(bytes) {
+  /**
+   * Allocate `bytes` (rounded up to 16). `expected` is how many bytes (this one included) are about
+   * to be allocated in all; a page made for this allocation is sized for them.
+   * @returns {{ page: number, offset: number, bytes: number }} offset in bytes
+   */
+  alloc(bytes, expected = 0) {
     const units = Math.max(1, Math.ceil(bytes / UNIT));
     for (let p = 0; p < this.pages.length; p++) {
       const at = this.pages[p].alloc.alloc(units);
       if (at >= 0) return { page: p, offset: at * UNIT, bytes: units * UNIT };
     }
-    const page = this.addPage(units * UNIT);
+    const page = this.addPage(units * UNIT, expected);
     const at = this.pages[page].alloc.alloc(units);
     if (at < 0) throw new Error('geometry pool: allocation failed in a new page');
     return { page, offset: at * UNIT, bytes: units * UNIT };

@@ -16,8 +16,12 @@
 // "// #section" lines; a shader module is the plain join of the sections it needs (no build
 // step). The `pool` section is generated: the geometry pool pages as storage bindings.
 
+import { isBroken } from './testhooks.js';
+
 /** The text between "// #section name" and the next section line. */
 export function section(text, name) {
+  // A checkout that turns line ends into CR LF (a Windows git setting) must not break the section lines.
+  if (!isBroken('shader-crlf-not-handled')) text = text.replace(/\r\n/g, '\n');
   const marker = `// #section ${name}\n`;
   const at = text.indexOf(marker);
   if (at < 0) throw new Error(`scene.wgsl has no section "${name}"`);

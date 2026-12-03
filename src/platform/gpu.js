@@ -126,6 +126,7 @@ export async function requestGpu(opts = {}) {
   }
   const errors = [];
   device.addEventListener('uncapturederror', (ev) => {
+    if (isBroken('gpu-uncaptured-dropped')) return;
     const msg = (ev.error && ev.error.message) || 'unknown GPU error';
     if (errors.length < 20) errors.push(msg);
     if (opts.onError) opts.onError(msg);

@@ -1570,6 +1570,40 @@ export const tests = [
       ctx.eq(asked.json.asset.version, '2.0', 'json when asked');
     },
   },
+
+  // ======================================= fix round 2: attributes sharing a bufferView
+  {
+    name: 'gltf: two vertex attributes in one bufferView without a byteStride are warned about and read tightly packed',
+    break: 'gltf-shared-view-stride-warning-skipped',
+    rule: async (ctx) => {
+      const pos = f32(0, 0, 0, 1, 0, 0, 0, 1, 0);
+      const nrm = f32(0, 0, 1, 0, 0, 1, 0, 0, 1);
+      const both = new Float32Array(18);
+      both.set(pos, 0);
+      both.set(nrm, 9);
+      const w = new GlbWriter();
+      const view = w.bufferView(both, { target: 34962 }); // one view, no byteStride, two accessors one after the other
+      const a = w.accessor(pos, 'VEC3', { bufferView: view, byteOffset: 0, count: 3, min: [0, 0, 0], max: [1, 1, 0] });
+      const b = w.accessor(nrm, 'VEC3', { bufferView: view, byteOffset: 36, count: 3 });
+      w.mesh([{ attributes: { POSITION: a, NORMAL: b } }]);
+      const { model, bin } = await loadOk(ctx, w);
+      const shared = model.warnings.filter((t) => /bufferView 0 has no byteStride/.test(t) && /specification requires a byteStride/.test(t));
+      ctx.eq(shared.length, 1, `one warning about bufferView 0 (all warnings: ${model.warnings.join(' | ')})`);
+      sameValues(ctx, readAccessorFloat(model, a, bin), pos, 'positions read tightly packed');
+      sameValues(ctx, readAccessorFloat(model, b, bin), nrm, 'normals read tightly packed');
+      // a view with a byteStride (interleaved), and a view used by one attribute only, are fine
+      const w2 = new GlbWriter();
+      const il = w2.interleaved([
+        { name: 'POSITION', data: pos, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+        { name: 'NORMAL', data: nrm, type: 'VEC3' },
+      ]);
+      const alone = w2.accessor(f32(0, 0, 0, 1, 0, 0, 0, 1, 0), 'VEC3', { min: [0, 0, 0], max: [1, 1, 0] });
+      w2.mesh([{ attributes: il.attributes }]);
+      w2.mesh([{ attributes: { POSITION: alone } }]);
+      const ok = await loadOk(ctx, w2);
+      ctx.eq(ok.model.warnings.filter((t) => /no byteStride/.test(t)).length, 0, 'no warning when the stride is there or the view is not shared');
+    },
+  },
 ];
 
 // `buildModel` is used directly by tools and later modules; keep it reachable from here.

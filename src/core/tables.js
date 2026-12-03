@@ -24,6 +24,7 @@
 
 import { RangeAllocator } from './pool.js';
 import { isBroken } from './testhooks.js';
+import { checkStorageBuffer, storageBufferLimit } from './limits.js';
 
 export class SlotTable {
   /**
@@ -50,6 +51,7 @@ export class SlotTable {
   get used() { return this.alloc_.usedUnits; }
 
   _resize(capacity) {
+    checkStorageBuffer(this.device, capacity * this.stride, `the ${this.name} table (${capacity} slots)`); // before anything is made
     const old = this.buffer;
     const oldCap = this.capacity;
     const cpu = new ArrayBuffer(capacity * this.stride);
@@ -83,6 +85,8 @@ export class SlotTable {
     if (at < 0) {
       let cap = this.capacity * 2;
       while (cap < this.capacity + n) cap *= 2;
+      const most = Math.floor(storageBufferLimit(this.device) / this.stride); // doubling may overshoot a limit that still allows enough
+      if (cap > most && most >= this.capacity + n) cap = most;
       this._resize(cap);
       at = this.alloc_.alloc(n);
       if (at < 0) throw new Error(`table ${this.name}: cannot place ${n} slots after growing`);

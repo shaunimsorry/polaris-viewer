@@ -130,8 +130,10 @@ export class Scene {
 
   /** Throw away the loaded file (tables and pool) and start empty again; layouts and pipelines stay. */
   reset() {
-    for (const t of Object.values(this.tables)) t.dispose();
-    this.pool.dispose();
+    if (!isBroken('reset-keeps-buffers')) {
+      for (const t of Object.values(this.tables)) t.dispose();
+      this.pool.dispose();
+    }
     this._createStorage();
   }
 
@@ -243,7 +245,9 @@ export class Scene {
     for (const p of plans) for (const d of [p.posData, p.idxData]) if (d) convBytes += align16(d.byteLength);
     const chunkBytes = chunks.reduce((n, c) => n + align16(c.end - Math.floor(c.start / 16) * 16), 0);
     if (chunks.length === 1 && this.pool.pages.length === 0 && chunkBytes + convBytes <= this.pool.pageBytes) {
-      this.pool.addPage(chunkBytes + convBytes + 4096);
+      // everything in one page, with a little room; the room never makes the page bigger than a page can be
+      const want = chunkBytes + convBytes + 4096;
+      this.pool.addPage(isBroken('pool-first-page-unclamped') ? want : Math.min(want, this.pool.pageBytes));
     }
     for (const c of chunks) {
       const start = Math.floor(c.start / 16) * 16;
@@ -254,8 +258,10 @@ export class Scene {
       for (const c of chunks) if (binOffset >= c.start && binOffset < c.end) return { page: c.alloc.page, byte: c.alloc.offset + (isBroken('pool-chunk-offset-ignored') ? 0 : binOffset - c.start) };
       throw new Error(`BIN offset ${binOffset} is outside every pool chunk`);
     };
+    let convLeft = convBytes; // converted bytes not yet placed: a new page for them is made that big
     const place = (data) => { // converted data: its own range, padded to a multiple of 4 bytes for writeBuffer
-      const r = this.pool.alloc(data.byteLength);
+      const r = this.pool.alloc(data.byteLength, convLeft);
+      convLeft -= align16(data.byteLength);
       const bytes = new Uint8Array(Math.ceil(data.byteLength / 4) * 4);
       bytes.set(bytesOf(data));
       this.pool.write(r.page, r.offset, bytes);

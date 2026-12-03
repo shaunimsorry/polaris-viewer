@@ -26,6 +26,10 @@
 
 import { composeShader } from './shadertext.js';
 import { isBroken } from './testhooks.js';
+import { checkStorageBuffer } from './limits.js';
+
+/** Workgroups per dimension of a dispatch that every WebGPU device allows. */
+export const MAX_DISPATCH = 65535;
 
 export const BUCKETS = ['cull back, ccw front', 'cull back, cw front (mirrored)', 'no culling (double sided)'];
 
@@ -37,6 +41,8 @@ export class Culler {
     this.numWork = 0;
     this.numWorkgroups = 0;
     this.listCap = 0;
+    this.dispatchWidth = MAX_DISPATCH; // workgroups per row of the 2D dispatch (tests make it small)
+    this.countsSlackWords = 0; // extra words after the counts (tests look there for stray writes)
     this.version = 0; // changes when the buffers are replaced (bind groups must be rebuilt)
     this.frameIndex = 0;
     this.lastPoll = -Infinity; // time of the last counter request (performance.now)
@@ -68,15 +74,19 @@ export class Culler {
   /** (Re)allocate the working buffers for `numWork` work items. */
   configure(numWork) {
     const dev = this.device;
+    const numWorkgroups = Math.max(1, Math.ceil(numWork / 64));
+    const listCap = Math.max(1, numWork);
+    checkStorageBuffer(dev, 3 * listCap * 4, `the cull lists (${numWork} work items)`); // before the old buffers go
+    checkStorageBuffer(dev, numWorkgroups * 16 + this.countsSlackWords * 4, `the cull counts (${numWork} work items)`);
     if (this.buf) for (const b of Object.values(this.buf)) b.destroy();
     this.numWork = numWork;
-    this.numWorkgroups = Math.max(1, Math.ceil(numWork / 64));
-    this.listCap = Math.max(1, numWork);
+    this.numWorkgroups = numWorkgroups;
+    this.listCap = listCap;
     const S = GPUBufferUsage.STORAGE;
     const make = (label, size, usage) => dev.createBuffer({ label, size: Math.max(16, size), usage });
     const buf = {
       flags: make('cull flags', this.listCap * 4, S | GPUBufferUsage.COPY_SRC),
-      counts: make('cull counts', this.numWorkgroups * 16, S),
+      counts: make('cull counts', this.numWorkgroups * 16 + this.countsSlackWords * 4, S | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST),
       bases: make('cull bases', this.numWorkgroups * 16, S),
       lists: make('cull lists', 3 * this.listCap * 4, S | GPUBufferUsage.COPY_SRC),
       args: make('cull args', 48, S | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST),
@@ -94,17 +104,23 @@ export class Culler {
     this.version++;
   }
 
-  /** The compaction order for the next frame's uniform: 0 = stable; 1 = reversed within a workgroup (planted breaks only). */
-  nextOrderMode() {
+  /**
+   * The flags word of the frame uniform: bit 0 = reversed within a workgroup, bit 1 = no workgroup
+   * guard, bit 2 = a scan that ignores chunks (all planted breaks only), then the dispatch width.
+   */
+  nextFlags() {
     const i = this.frameIndex++;
-    if (isBroken('cull-compaction-reversed')) return 1;
-    if (isBroken('cull-order-alternates') && (i & 1) === 1) return 1;
-    return 0;
+    let flags = 0;
+    if (isBroken('cull-compaction-reversed')) flags |= 1;
+    if (isBroken('cull-order-alternates') && (i & 1) === 1) flags |= 1;
+    if (isBroken('cull-workgroup-guard-missing')) flags |= 2;
+    if (isBroken('cull-scan-single-chunk')) flags |= 4;
+    return flags | (this.dispatchWidth << 3);
   }
 
   /** Counts for the frame uniform. */
   uniformInfo() {
-    return { numWork: this.numWork, numWorkgroups: this.numWorkgroups, listCap: this.listCap, orderMode: this.nextOrderMode() };
+    return { numWork: this.numWork, numWorkgroups: this.numWorkgroups, listCap: this.listCap, flags: this.nextFlags() };
   }
 
   /**
@@ -115,8 +131,8 @@ export class Culler {
     enc.clearBuffer(this.buf.stats);
     if (this.numWork === 0) { enc.clearBuffer(this.buf.args); return; }
     const sceneGroup = scene.cullBindGroup();
-    const wgX = Math.min(this.numWorkgroups, 65535);
-    const wgY = Math.ceil(this.numWorkgroups / 65535);
+    const wgX = Math.min(this.numWorkgroups, this.dispatchWidth);
+    const wgY = Math.ceil(this.numWorkgroups / this.dispatchWidth);
     const run = (name, x, y, writes) => {
       const pass = enc.beginComputePass({ label: `cull ${name}`, ...(writes ? { timestampWrites: writes } : {}) });
       pass.setPipeline(this.pipelines[name]);

@@ -14,7 +14,10 @@
 
 // Getting a GLB into the page: a file picker, drag and drop, and the ?file=<url> parameter.
 // Every path ends in a callback with something `openSource` (src/platform/source.js) accepts:
-// a File, or a URL string.
+// a File, or a URL string. A URL from the address bar is checked first (`checkFileUrl`): the page
+// opens files from its own server only.
+
+import { isBroken } from '../core/testhooks.js';
 
 /** Wire a file input and a drop zone. `onFile(file)` is called with a File. Returns a function that removes the listeners. */
 export function wireFileInputs({ input, dropTarget, onFile }) {
@@ -47,4 +50,28 @@ export function wireFileInputs({ input, dropTarget, onFile }) {
 export function fileParameter(search = location.search) {
   const v = new URLSearchParams(search).get('file');
   return v && v.length > 0 ? v : null;
+}
+
+/**
+ * Decide whether the page may fetch `value` (the ?file= parameter). Only an http or https address
+ * on the page's own origin is accepted, so a shared link cannot make the viewer download a file
+ * from, or send a request to, another host. A relative address is resolved against `base`.
+ * @param {string} value
+ * @param {string} [base] the page address (location.href)
+ * @returns {{ url: string, error: null } | { url: null, error: string }}
+ */
+export function checkFileUrl(value, base = location.href) {
+  const refuse = (why) => ({ url: null, error: `${why} The viewer only opens files from the server it came from. Download the file and open it with the Open GLB button, or drop it on the page.` });
+  let u;
+  let page;
+  try {
+    page = new URL(base);
+    u = new URL(value, page);
+  } catch {
+    return refuse('This address is not a valid URL.');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return refuse(`The address uses "${u.protocol}", not http or https.`);
+  if (u.username !== '' || u.password !== '') return refuse('The address contains a user name or password.');
+  if (u.origin !== page.origin && !isBroken('file-url-any-origin')) return refuse(`The address is on another origin (${u.origin}), not ${page.origin}.`);
+  return { url: u.href, error: null };
 }

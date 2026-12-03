@@ -141,9 +141,10 @@ export class Camera {
     const k = 1 / Math.tan(this.fovY / 2);
     const n = this.near;
     const reversed = depthConvention().reversed;
+    const kx = isBroken('projection-aspect-swapped') ? k * aspect : k / aspect;
     // rows: x, y, z, w
     const rows = [
-      [r[0] * k / aspect, r[1] * k / aspect, r[2] * k / aspect, 0],
+      [r[0] * kx, r[1] * kx, r[2] * kx, 0],
       [u[0] * k, u[1] * k, u[2] * k, 0],
       reversed ? [0, 0, 0, n] : [f[0], f[1], f[2], -n],
       [f[0], f[1], f[2], 0],
@@ -205,7 +206,7 @@ export const DEFAULT_LOOK = Object.freeze({
 });
 
 /** exposure = 1 / (1.2 * 2^EV100) (architecture note, section 6) */
-export const exposureOf = (ev100) => 1 / (1.2 * 2 ** ev100);
+export const exposureOf = (ev100) => 1 / (1.2 * 2 ** (isBroken('look-exposure-wrong') ? ev100 + 1 : ev100));
 
 /** The colour the sky shows behind the scene, as the output transform makes it (sRGB 0..1). */
 export function backgroundColour(look) {
@@ -221,7 +222,7 @@ export const FRAME_UNIFORM_BYTES = 256;
 
 /**
  * Fill the "frame" uniform (layout of `Frame` in scene.wgsl).
- * @param {{ width: number, height: number, numWork: number, numWorkgroups: number, listCap: number, orderMode: number }} cull
+ * @param {{ numWork: number, numWorkgroups: number, listCap: number, flags: number }} cull
  */
 export function packFrame(camera, look, size, cull, out = new ArrayBuffer(FRAME_UNIFORM_BYTES)) {
   const f32 = new Float32Array(out);
@@ -237,6 +238,6 @@ export function packFrame(camera, look, size, cull, out = new ArrayBuffer(FRAME_
   f32.set([look.skyColour[0], look.skyColour[1], look.skyColour[2], look.skyLux], 48);
   f32.set([exposureOf(look.ev100), 0, 0, 0], 52);
   f32.set([size.width, size.height, 0, 0], 56);
-  u32.set([cull.numWork, cull.numWorkgroups, cull.listCap, cull.orderMode], 60);
+  u32.set([cull.numWork, cull.numWorkgroups, cull.listCap, cull.flags], 60);
   return out;
 }

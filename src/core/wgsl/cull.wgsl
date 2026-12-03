@@ -37,6 +37,12 @@
 
 const WG: u32 = 64u;
 
+// frame.info.w packs the planted-break bits and the dispatch width: bit 0 = reversed compaction order (planted break), bit 1 = the
+// workgroup guard of `flag` is off (planted break), bit 2 = the scan treats every chunk as one
+// workgroup (planted break), and the dispatch width (workgroups per row of the 2D dispatch) from bit 3 up.
+fn dispatchWidth() -> u32 { return frame.info.w >> 3u; }
+fn workgroupIndex(wg: vec3u) -> u32 { return wg.x + wg.y * dispatchWidth(); }
+
 /** True when the box (local space) of the node is not entirely outside one frustum plane. */
 fn boxInFrustum(mn: vec3f, mx: vec3f, nd: Node) -> bool {
   var outside = 31u; // bit i stays set while every corner so far is outside plane i
@@ -56,7 +62,7 @@ var<workgroup> wgStat: array<atomic<u32>, 2>;
 
 @compute @workgroup_size(64)
 fn flag(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
-  let wgl = wg.x + wg.y * 65535u;
+  let wgl = workgroupIndex(wg);
   let w = wgl * WG + li;
   if (li < 4u) { atomicStore(&wgCount[li], 0u); }
   if (li < 2u) { atomicStore(&wgStat[li], 0u); }
@@ -81,7 +87,8 @@ fn flag(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
     flags[w] = f;
   }
   workgroupBarrier();
-  if (li == 0u) {
+  // The 2D dispatch can start workgroups past the last real one: they own no counts.
+  if (li == 0u && (wgl < frame.info.y || (frame.info.w & 2u) != 0u)) {
     for (var b = 0u; b < 3u; b++) { counts[wgl * 4u + b] = atomicLoad(&wgCount[b]); }
     atomicAdd(&stats[0], atomicLoad(&wgStat[0]));
     atomicAdd(&stats[1], atomicLoad(&wgStat[1]));
@@ -93,7 +100,8 @@ var<workgroup> chunkSum: array<vec4u, 256>;
 @compute @workgroup_size(256)
 fn scan(@builtin(local_invocation_index) t: u32) {
   let nwg = frame.info.y;
-  let chunk = (nwg + 255u) / 256u;
+  var chunk = (nwg + 255u) / 256u;
+  if ((frame.info.w & 4u) != 0u) { chunk = 1u; } // planted break: ignores that one thread covers several workgroups
   let lo = t * chunk;
   let hi = min(lo + chunk, nwg);
   var s = vec3u(0u);
@@ -128,7 +136,7 @@ var<workgroup> wgFlag: array<u32, 64>;
 
 @compute @workgroup_size(64)
 fn compact(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
-  let wgl = wg.x + wg.y * 65535u;
+  let wgl = workgroupIndex(wg);
   let w = wgl * WG + li;
   var f = 0u;
   if (w < frame.info.x) { f = flags[w]; }
@@ -144,7 +152,7 @@ fn compact(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li
     }
   }
   var rank = before;
-  if (frame.info.w == 1u) { rank = total - 1u - before; } // planted break: reversed within the workgroup
+  if ((frame.info.w & 1u) == 1u) { rank = total - 1u - before; } // planted break: reversed within the workgroup
   let b = f - 1u;
   lists[b * frame.info.z + bases[wgl * 4u + b] + rank] = w;
 }

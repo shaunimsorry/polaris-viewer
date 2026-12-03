@@ -15,7 +15,7 @@
 // The GPU cull: what it keeps, the order it keeps it in, and that a still view draws the
 // same picture in every frame.
 
-import { makeFrame, openBytes, readPixels, diffPictures } from './lib/engine.js';
+import { makeFrame, openBytes, readPixels, readBuffer, diffPictures } from './lib/engine.js';
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData } from './lib/synth.js';
 
@@ -45,7 +45,84 @@ function gridOfBoxes(n) {
   return w.build();
 }
 
+/**
+ * `cols` x `rows` boxes in a plane, one node each, one work item each. Node k is mirrored when
+ * k % 5 == 2, uses a double-sided material when k % 7 == 3 (which wins over mirrored), and sits far
+ * behind a camera at the usual place when k % 11 == 4, so the cull drops it. With `plain`, none of that.
+ */
+function planeOfBoxes(cols, rows, plain = false) {
+  const w = new GlbWriter();
+  const mesh = addMesh(w, boxData(), { material: material(w, [0.7, 0.7, 0.2]) });
+  const meshTwo = addMesh(w, boxData(), { material: material(w, [0.2, 0.7, 0.7], { doubleSided: true }) });
+  const nodes = [];
+  for (let k = 0; k < cols * rows; k++) {
+    nodes.push(w.node({
+      mesh: !plain && k % 7 === 3 ? meshTwo : mesh,
+      translation: [((k % cols) - cols / 2) * 2, (Math.floor(k / cols) - rows / 2) * 2, !plain && k % 11 === 4 ? 1000 : 0],
+      scale: !plain && k % 5 === 2 ? [-1, 1, 1] : [1, 1, 1],
+    }));
+  }
+  w.scene(nodes);
+  return w.build();
+}
+
 export const tests = [
+  {
+    name: 'cull: with 30,000 work items (several workgroups per scan thread) the lists equal the expected lists exactly',
+    break: 'cull-scan-single-chunk',
+    rule: async (ctx) => {
+      const cols = 200;
+      const rows = 150;
+      const env = await makeFrame(ctx); // 160 x 120
+      try {
+        const { info } = await openBytes(env.frame, planeOfBoxes(cols, rows));
+        ctx.eq(info.work, cols * rows, 'work items');
+        ctx.assert(env.frame.culler.numWorkgroups > 256, `the scan needs more than 256 workgroups to use chunks, has ${env.frame.culler.numWorkgroups}`);
+        // eye 450 m in front of the plane, looking at it: all the boxes that are in front of the eye are in view
+        env.frame.camera.setView({ target: [0, 0, 0], distance: 450, azimuth: 0, elevation: 0 });
+        env.frame.renderFrame();
+        const r = await env.frame.culler.readBack();
+        const expected = [[], [], []]; // computed here from the rules of planeOfBoxes: ascending work index per bucket
+        for (let k = 0; k < cols * rows; k++) {
+          if (k % 11 === 4) continue;
+          expected[k % 7 === 3 ? 2 : k % 5 === 2 ? 1 : 0].push(k);
+        }
+        ctx.eq(r.drawn, expected[0].length + expected[1].length + expected[2].length, 'work items drawn');
+        for (let b = 0; b < 3; b++) {
+          const got = r.lists[b];
+          ctx.eq(got.length, expected[b].length, `bucket ${b}: list length`);
+          for (let i = 0; i < got.length; i++) {
+            if (got[i] !== expected[b][i]) ctx.assert(false, `bucket ${b}: entry ${i} is ${got[i]}, expected ${expected[b][i]}`);
+          }
+        }
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'cull: workgroups that a 2D dispatch starts past the last real one write nothing',
+    break: 'cull-workgroup-guard-missing',
+    rule: async (ctx) => {
+      const env = await makeFrame(ctx);
+      try {
+        const culler = env.frame.culler;
+        culler.dispatchWidth = 4; // 640 work items = 10 workgroups, dispatched as 4 x 3 = 12: two too many
+        culler.countsSlackWords = 16; // room after the counts, where a stray write would land
+        const { info } = await openBytes(env.frame, planeOfBoxes(32, 20, true));
+        ctx.eq(info.work, 640, 'work items');
+        ctx.eq(culler.numWorkgroups, 10, 'workgroups');
+        const slackAt = culler.numWorkgroups * 16;
+        const sentinel = new Uint32Array(16).fill(0xdeadbeef);
+        env.device.queue.writeBuffer(culler.buf.counts, slackAt, sentinel);
+        env.frame.camera.setView({ target: [0, 0, 0], distance: 80, azimuth: 0, elevation: 0 });
+        env.frame.renderFrame();
+        const r = await culler.readBack();
+        const words = new Uint32Array(await readBuffer(env.device, culler.buf.counts, slackAt + 64));
+        for (let i = 0; i < 16; i++) ctx.eq(words[slackAt / 4 + i], 0xdeadbeef, `word ${i} after the counts was written by a workgroup that owns no counts`);
+        ctx.eq(r.counts[0], 640, 'all boxes are in the plain bucket');
+        ctx.assert(r.lists[0].every((v, i) => v === i), 'the list holds 0..639 in order');
+      } finally { env.done(); }
+    },
+  },
   {
     name: 'cull: the lists keep work items in ascending order, in every bucket',
     break: 'cull-compaction-reversed',

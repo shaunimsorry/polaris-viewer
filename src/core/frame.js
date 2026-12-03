@@ -29,6 +29,7 @@ import { Scene } from './scene.js';
 import { Culler } from './cull.js';
 import { warmupModel } from './warm.js';
 import { Camera, DEFAULT_LOOK, FRAME_UNIFORM_BYTES, backgroundColour, depthConvention, packFrame } from './camera.js';
+import { isBroken } from './testhooks.js';
 
 /**
  * @param {object} opts
@@ -87,6 +88,8 @@ export class Frame {
     this.lastRendered = -1;
     this.onFrame = null; // optional callback(stats) after each frame
     this.loadPhases = null;
+    this.loading = false; // a load is running: the scheduler draws nothing meanwhile
+    this._loadChain = Promise.resolve(); // loads run one after the other
   }
 
   async init() {
@@ -139,20 +142,72 @@ export class Frame {
   }
 
   /**
-   * Apply a loaded file. Replaces the previous one.
+   * Apply a loaded file. Replaces the previous one. Loads run one at a time, in the order they
+   * were asked for: a second call waits for the first to end, then replaces it. A load that fails
+   * (a JavaScript error or a GPU error: out of memory, a size over a device limit) throws and
+   * leaves the scene empty, so the next file can be opened.
    * @param {object} model @param {Uint8Array | null} bin
    * @param {(phase: string, ms: number) => void} [onPhase]
    */
-  async load(model, bin, onPhase) {
-    if (this.scene.info) this.scene.reset();
+  load(model, bin, onPhase) {
+    // planted break: the old behaviour, no queue and a reset only when a file was already shown
+    if (isBroken('load-not-serialized')) return this._load(model, bin, onPhase, true);
+    const run = this._loadChain.then(() => this._load(model, bin, onPhase));
+    this._loadChain = run.catch(() => {});
+    return run;
+  }
+
+  /** Throw away the loaded file: tables, pool and the cull's buffers. Safe at any time. */
+  _clearScene() {
+    if (isBroken('load-reset-skipped')) return;
+    this.scene.reset();
+    this.culler.configure(0);
+  }
+
+  async _load(model, bin, onPhase, resetOnlyIfShown = false) {
+    const dev = this.device;
+    this.loading = true;
+    // always: what an earlier load left behind (a half-built one included) must not stay
+    if (!resetOnlyIfShown || this.scene.info) this._clearScene();
+    // GPU errors raised while the file goes up are collected here, not left to the console
+    dev.pushErrorScope('out-of-memory');
+    dev.pushErrorScope('validation');
+    let info = null;
+    let failure = null;
     const phases = {};
-    const info = await this.scene.load(model, bin, { onPhase: (n, ms) => { phases[n] = ms; if (onPhase) onPhase(n, ms); } });
-    this.culler.configure(this.scene.numWork);
-    this.renderer.sceneChanged({ structure: true });
-    this.camera.startView({ cameras: info.cameras, box: info.box }, this.aspect);
-    this.loadPhases = phases;
+    try {
+      info = await this.scene.load(model, bin, { onPhase: (n, ms) => { phases[n] = ms; if (onPhase) onPhase(n, ms); } });
+      this.culler.configure(this.scene.numWork);
+      this.renderer.sceneChanged({ structure: true });
+      this.camera.startView({ cameras: info.cameras, box: info.box }, this.aspect);
+      this.loadPhases = phases;
+      await dev.queue.onSubmittedWorkDone();
+    } catch (e) {
+      failure = e;
+    }
+    const gpuError = await this._popLoadScopes();
+    this.loading = false;
+    if (failure || gpuError) {
+      this._clearScene();
+      this.invalidate();
+      if (!gpuError) throw failure;
+      const text = (failure && failure.message) || '';
+      throw new Error(failure ? `${text} (GPU error: ${gpuError})` : `The GPU reported an error while the file was loaded: ${gpuError}`);
+    }
     this.invalidate();
     return info;
+  }
+
+  /** Pop the two scopes pushed by `_load`; the text of the first GPU error among them, or ''. */
+  async _popLoadScopes() {
+    let text = '';
+    for (let i = 0; i < 2; i++) {
+      try {
+        const err = await this.device.popErrorScope();
+        if (err && !text) text = err.message || String(err);
+      } catch { /* the device is gone: its loss is reported on its own */ }
+    }
+    return isBroken('load-gpu-errors-ignored') ? '' : text;
   }
 
   _ensureTargets() {
@@ -234,7 +289,7 @@ export class Frame {
 
   _tick() {
     this.tickId = null;
-    if (!this.target) return;
+    if (!this.target || this.loading) return; // a load ends with `invalidate`
     const before = this.lastRendered;
     this.renderFrame();
     // keep going while the camera moves: it changed since the previous picture
