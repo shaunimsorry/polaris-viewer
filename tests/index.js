@@ -17,4 +17,5 @@
 // Add a line here when you add a test file.
 export default [
   './selftest.js',
+  './reader.js',
 ];
