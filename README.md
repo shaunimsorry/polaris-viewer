@@ -54,6 +54,19 @@ The bar after the camera buttons has one button for each way the picture can be 
 
 The toggles next to the buttons (Shadows, AO, Sky & haze, Wire overlay) are greyed where the mode shown does not use them. Z steps through Flat, Solid, Lit and Material (the ones that exist), and Shift+Z switches Wire on and off.
 
+### The axis widget and the names of the axes
+
+The widget at the top right (not in a still) shows the three axes as the camera sees them, so it also shows which way you are heading in Walk, Drive and Free. Click an end to look along that axis from that end (the click is a view key: from Walk, Drive or Free it goes to Orbit and gives the mouse back), drag it to turn round the view. Every end can be reached with Tab and used with Enter or Space, and is read out with the view it leads to. The list under it chooses what the axes are called:
+
+| Preset | Up | Axes |
+|---|---|---|
+| Blender (the default) | Z | X right, Y into the picture from the front, so -Y is forward |
+| Maya | Y | +Z toward the viewer |
+| Z up, X forward (left-handed, unverified) | Z | X forward, Y to the right (a left-handed system, a convention used by some game engines); not yet checked against any engine's own tools |
+| glTF | Y | +Z toward the viewer |
+
+The preset changes only labels: the widget, the names of the views the widget reads out, the order of an object's size in the Info tab, and later the differences the measure shows. The picture and the file never change. The keys do not follow the labels: the numpad always goes to Blender's views (Numpad 1 is the view Blender calls Front), whatever the preset. The choice is remembered by the browser. The list can be stepped through with the arrow keys; Enter or Esc gives the focus back to the page.
+
 ### All keys and mouse buttons
 
 The Help button lists every key and mouse route, made from the same table the viewer uses, so the list is never out of date; one that nothing does yet says "not yet".
@@ -61,15 +74,23 @@ The Help button lists every key and mouse route, made from the same table the vi
 | Key or button | What it does |
 |---|---|
 | W A S D, arrows, E, Q, Shift | Move, up and down, ten times faster. |
-| 1 2 3 4 (also Numpad 1 to 4) | Orbit, Walk, Drive, Free. |
+| 1 2 3 4 (the top row) | Orbit, Walk, Drive, Free. |
+| Numpad 1, 3, 7 | Blender's Front, Right and Top view, round the point the view turns about (Orbit's pivot); with Ctrl the opposite side (Back, Left, Bottom). Top and Bottom look exactly straight down and up. |
+| Numpad 9 | Turn half way round the vertical, keeping the elevation, as Blender does; a view along an axis goes to its opposite. |
+| Numpad 4, 6, 8, 2 | Orbit left, right, up and down by 15 degrees; held down, they repeat. |
+| Numpad + and - | Zoom in and out by a notch of the wheel; held down, they repeat. |
+| Numpad 0 | Cut to the first camera of the file (nothing happens when the file has none). |
+| Numpad . | Frame the selected objects (nothing happens when nothing is selected). |
+| Numpad 5 | Orthographic view on and off (not yet). |
 | Home | Back to the start view. |
 | H, Alt+H, Shift+H | Hide the selected objects (and deselect them), show all objects, hide everything except the selected objects. |
-| F | Frame the selection (not yet). |
+| F | Frame the selection, or everything shown when nothing is selected (hidden objects are left out). |
 | Z, Shift+Z | Next view mode; Wire on and off. |
 | T, N, M | The Objects panel on the left, the Info and Look panel on the right, Measure (not yet). The Objects panel and the Info tab work (see Selecting objects); the Look tab and Measure are placeholders for now. |
-| Left drag, middle drag | Turn round the view (Orbit). A press that moves less than 4 px is a click, one that moves 4 px or more is a drag. |
+| Left drag, middle drag | Turn round the view (Orbit). A press that moves less than 4 px is a click, one that moves 4 px or more is a drag. A middle drag in Walk, Drive or Free goes to Orbit first, but only while the mouse is not captured: with the mouse captured no press is read, so press Esc first. |
 | Left click, Shift+left click | Select the object under the pointer; Shift adds it to the selection, or takes it out when it is already selected. A click on the sky clears the selection. A press that moves 4 px or more is a drag, not a click, and no click picks while the mouse is captured (Walk, Drive, Free). |
-| Shift+middle drag, right drag, Ctrl+middle drag | Pan, zoom (not yet). |
+| Shift+middle drag, right drag | Pan: the picture follows the pointer (not while the mouse is captured). |
+| Ctrl+middle drag | Zoom: drag down to move away, up to come closer. |
 | Wheel | Move in and out; in Free the speed. |
 
 ### Selecting objects

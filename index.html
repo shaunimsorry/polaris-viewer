@@ -66,14 +66,19 @@ limitations under the License.
   .panel { position: fixed; top: var(--bar-h); bottom: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px 10px; overflow: auto; z-index: 5; display: none; }
   #tree { left: 10px; width: 280px; min-width: 180px; max-width: 50vw; resize: horizontal; }
   #side { right: 10px; width: 320px; max-width: 50vw; }
-  body.has-axis #side { top: calc(var(--bar-h) + 104px); }
+  body.has-axis #side { top: calc(var(--bar-h) + 134px); }
   .panel h2 { margin: 2px 0 6px; font-size: 14px; }
   .panel .tabs { display: flex; gap: 0; margin-bottom: 8px; }
   .panel .tabs .btn { border-radius: 0; margin-left: -1px; flex: 1; }
   .panel .tabs .btn:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
   .panel .tabs .btn:last-child { border-radius: 0 6px 6px 0; }
   .panel .soon, #measure .soon { color: var(--dim); }
-  #axis { position: fixed; top: var(--bar-h); right: 10px; width: 96px; height: 96px; z-index: 5; display: none; }
+  #axis { position: fixed; top: var(--bar-h); right: 10px; width: 96px; height: 126px; z-index: 5; display: none; }
+  #axis svg { display: block; touch-action: none; cursor: grab; user-select: none; }
+  #axis svg:active { cursor: grabbing; }
+  #axis g[data-axis] { cursor: pointer; outline: none; }
+  #axis g[data-axis]:focus-visible circle { stroke: #fff; stroke-width: 3; }
+  #axis select { width: 96px; margin-top: 4px; padding: 2px 4px; font-size: 12px; }
   #measure { position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 14px; z-index: 5; display: none; }
   #help { position: fixed; left: 10px; top: var(--bar-h); width: min(440px, 94vw); max-height: calc(100vh - var(--bar-h) - 18px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 14px 8px; display: none; z-index: 10; }
   #help h3 { margin: 10px 0 4px; font-size: 14px; }
@@ -166,6 +171,7 @@ limitations under the License.
   <h3>Moving through the scene</h3>
   <p>In Walk, Drive and Free, click the view to capture the mouse, then move it to look; Esc gives the mouse back. With the mouse captured the panels cannot be clicked: press Esc first.</p>
   <p>Walk is 1.4 m/s with the eye 1.6 m above the ground; Drive is 14 m/s with the eye 1.2 m above it; Free starts at 14 m/s and has no ground. Walk and Drive follow the ground under you and glide over steps. Choosing Walk or Drive from Orbit or Free starts you on the ground under the middle of the picture, looking the same way with the view levelled: a wall there puts you one metre in front of it, a roof there puts you on the roof, and the sky puts you under the point Orbit was turning round. Walk to Drive does not move you. The Home button and the list of cameras work as the keys do: the list cuts to a camera of the file.</p>
+  <p>The axis widget at the top right shows the three axes as the camera sees them: click an end to look along that axis from that end, drag it to turn round the view, and use its list to choose what the axes are called (Blender, Maya, a Z-up, X-forward left-handed convention used by some game engines, or glTF; the choice is remembered). The names change only the labels: the widget, the names of the views, the size of an object. F, the Numpad views and Home leave Walk, Drive and Free for Orbit and give the mouse back. The Numpad keys always go to Blender's views, whatever the axis names are. A drag of the middle or right button does not work while the mouse is captured: press Esc first.</p>
   <p>The buttons Flat, Debug and the others after the camera modes choose how the picture is drawn: Flat is the plain picture, Debug colours the surfaces by what they are (the list beside it chooses by what). The last choice is remembered.</p>
   <div id="keyHelp"></div>
   <h3>Watching the file</h3>

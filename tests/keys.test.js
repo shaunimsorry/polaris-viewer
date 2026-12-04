@@ -142,11 +142,11 @@ export const tests = [
     },
   },
   {
-    name: 'keys: H hides the selection, Alt+H shows all, Shift+H isolates it, and Home goes to the start view (H does not); the rows still to be decided keep what they did before the table: Numpad 1 to 4 choose the camera modes',
+    name: 'keys: H hides the selection, Alt+H shows all, Shift+H isolates it, and Home goes to the start view (H does not); no row is still to be decided, and the numpad no longer chooses camera modes (the top row does)',
     break: 'pending-key-changed',
     rule: async (ctx) => {
       const pending = BINDINGS.filter((x) => x.pending).map((x) => x.code).sort();
-      ctx.eq(pending.join(), 'Numpad1,Numpad2,Numpad3,Numpad4', 'the table marks exactly these rows as pending');
+      ctx.eq(pending.join(), '', 'the owner has answered every row: none is marked as pending');
       const r = rig();
       try {
         const objects = [];
@@ -160,18 +160,15 @@ export const tests = [
         ctx.eq(r.calls.homes, 0, 'and none of them goes to the start view');
         r.press('Home');
         ctx.eq(r.calls.homes, 1, 'Home goes to the start view');
-        for (const [code, mode] of [['Numpad1', 'orbit'], ['Numpad2', 'walk'], ['Numpad3', 'drive'], ['Numpad4', 'free']]) {
-          r.press(code);
-          ctx.eq(r.calls.modes[r.calls.modes.length - 1], mode, `${code} chooses ${mode}`);
-        }
-        ctx.eq(r.calls.modes.length, 4, 'and nothing else chose a mode');
+        for (const code of ['Numpad1', 'Numpad2', 'Numpad3', 'Numpad4']) r.press(code);
+        ctx.eq(r.calls.modes.length, 0, 'Numpad 1 to 4 choose no camera mode (they are views and orbit steps: see navkeys.test.js)');
         for (const [code, mode] of [['Digit1', 'orbit'], ['Digit2', 'walk'], ['Digit3', 'drive'], ['Digit4', 'free']]) {
           r.press(code);
           ctx.eq(r.calls.modes[r.calls.modes.length - 1], mode, `${code} chooses ${mode}`);
         }
         // a held key does not choose again
         r.press('Digit2', { repeat: true });
-        ctx.eq(r.calls.modes.length, 8, 'a key held down chooses once');
+        ctx.eq(r.calls.modes.length, 4, 'a key held down chooses once');
       } finally { r.done(); }
     },
   },

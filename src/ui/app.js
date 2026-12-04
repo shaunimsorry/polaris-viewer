@@ -55,7 +55,6 @@ import { wireCameraList } from './cameralist.js';
 import { renderGpuPanel, loadPreference } from './gpupanel.js';
 
 const $ = (id) => document.getElementById(id);
-const ORBIT_RADIANS_PER_PIXEL = 0.005;
 const app = { gpu: null, frame: null, last: null, error: null, ready: null, watch: null, reloads: [], lastReload: null };
 window.polarisApp = app; // for measurements and tests of the page
 
@@ -372,8 +371,7 @@ async function start() {
   frame.intents = app.input;
   app.chooseMode = app.input.chooseMode;
   wireCameraKeys(keys, app.input, modeButtons);
-  // a drag turns the orbit view (the left button, or the middle one); in Walk, Drive and Free the mouse looks round by the pointer lock instead
-  keys.on('view.orbit', (g) => { if (g.mode === 'orbit' && g.phase !== 'end') frame.flycam.orbit(-g.dx * ORBIT_RADIANS_PER_PIXEL, g.dy * ORBIT_RADIANS_PER_PIXEL); });
+  // the drags that turn, pan and zoom the view are the actions view.orbit, view.pan and view.zoom of src/ui/navkeys.js; in Walk, Drive and Free the mouse looks round by the pointer lock instead
   keys.on('cancel', () => app.input.leaveLock()); // the browser gives the capture back on Esc by itself; this is the same, for a page that was not given the key
   syncMode();
 

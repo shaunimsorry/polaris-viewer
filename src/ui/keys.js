@@ -22,8 +22,7 @@
 // the wheel. It hands every other key press to `keys.key(event)` and every click and drag to `keys.pointer(gesture)`.
 //
 // An action nothing has registered a handler for yet is marked "(not yet)" on the Help panel, so a later job that registers it
-// changes the Help without touching the table. Rows marked `pending` are ones whose meaning is still to be decided: they keep what
-// they did before the table existed.
+// changes the Help without touching the table.
 
 import { isBroken } from '../core/testhooks.js';
 
@@ -42,7 +41,7 @@ const CAMERA_TEXT = {
  * A key row: `{ input: 'key', code, shift?, ctrl?, alt?, action, group, text, ... }`. `shift` true or false means Shift must be down or
  * up; left out, it does not matter. Ctrl, Alt and Meta must be up unless the row says `ctrl` or `alt`. `held`: the key is a held one
  * (a movement key), read by the platform input and not fired as an event. `raw`: the platform input handles it by itself, the row is
- * for the Help.
+ * for the Help. `repeats`: the key held down repeats the action (the numpad's steps and zoom); every other key acts once, however long it is held.
  * A mouse row: `{ input: 'pointer', gesture: 'click' | 'drag', button, shift?, ctrl?, action, group, text }`. The wheel row is `raw`.
  */
 function keyRows() {
@@ -57,13 +56,28 @@ function keyRows() {
   held(['KeyQ'], 'move.down', 'Down (Free)');
   for (const c of ['ShiftLeft', 'ShiftRight']) key(c, 'move.fast', 'Move', 'Ten times faster', { raw: true });
 
-  // the camera modes: the top row and the numpad (the numpad is still to be decided and keeps this meaning for now)
-  CAMERA_MODES.forEach((m, i) => {
-    key(`Digit${i + 1}`, `camera.${m}`, 'Camera', CAMERA_TEXT[m]);
-    key(`Numpad${i + 1}`, `camera.${m}`, 'Camera', CAMERA_TEXT[m], { pending: true });
-  });
+  // the camera modes: the top row (the numpad has the views, below)
+  CAMERA_MODES.forEach((m, i) => key(`Digit${i + 1}`, `camera.${m}`, 'Camera', CAMERA_TEXT[m]));
   key('Home', 'view.home', 'Camera', 'Back to the start view');
   key('KeyF', 'view.frame', 'Camera', 'Frame the selection, or everything when nothing is selected');
+
+  // the views of the numpad (the owner's answer to D2: Blender's; Ctrl is the opposite side). The keys always go to Blender's views, whatever the
+  // axis preset is: the preset (src/core/axes.js) changes labels only, and a key does not move with a label
+  const view = (code, action, text, more = {}) => key(code, action, 'Views', text, more);
+  for (const [n, front, back, name, opposite] of [[1, 'front', 'back', 'Front', 'Back'], [3, 'right', 'left', 'Right', 'Left'], [7, 'top', 'bottom', 'Top', 'Bottom']]) {
+    view(`Numpad${n}`, `view.${front}`, `${name} view (Blender's)`, { ctrl: false });
+    view(`Numpad${n}`, `view.${back}`, `${opposite} view (Blender's: the opposite side)`, { ctrl: true });
+  }
+  view('Numpad9', 'view.flip', 'Turn half way round the vertical (the opposite side of a view along an axis)');
+  view('Numpad2', 'view.orbitDown', 'Orbit down by 15 degrees', { repeats: true });
+  view('Numpad8', 'view.orbitUp', 'Orbit up by 15 degrees', { repeats: true });
+  view('Numpad4', 'view.orbitLeft', 'Orbit left by 15 degrees', { repeats: true });
+  view('Numpad6', 'view.orbitRight', 'Orbit right by 15 degrees', { repeats: true });
+  view('NumpadAdd', 'view.zoomIn', 'Zoom in', { repeats: true });
+  view('NumpadSubtract', 'view.zoomOut', 'Zoom out', { repeats: true });
+  view('Numpad5', 'view.ortho', 'Orthographic view on and off');
+  view('Numpad0', 'view.camera', 'The first camera of the file');
+  view('NumpadDecimal', 'view.frameSelected', 'Frame the selected objects');
 
   // what is shown (the owner's answer to D1: H hides the selection, Alt+H shows all, Shift+H isolates it)
   key('KeyH', 'object.hide', 'Objects', 'Hide the selected objects (and deselect them)', { shift: false, alt: false });
@@ -97,18 +111,23 @@ function pointerRows() {
 /** The table. Frozen: an owner's answer is an edit of this file, nowhere else. */
 export const BINDINGS = Object.freeze([...keyRows(), ...pointerRows()].map((r) => Object.freeze(r)));
 
-/** The table the registry starts from: the table, with the rows that were pending made over by the planted break. */
+/** The table the registry starts from: the table, with the planted breaks' changes made (an owner's answer reached the table too early, or too late). */
 function defaultBindings() {
-  if (!isBroken('pending-key-changed')) return BINDINGS;
-  // planted break: an owner's answer reached the table too early (the numpad chooses views), and H has its old meaning back
-  return BINDINGS.map((r) => {
-    if (r.code === 'KeyH' && !r.alt && !r.shift) return { ...r, action: 'view.home' }; // (the old meaning of H)
-    if (r.pending && /^Numpad/.test(r.code)) return { ...r, action: `view.numpad${r.code.slice(6)}` };
+  const early = isBroken('pending-key-changed');
+  const late = isBroken('numpad-still-modes');
+  const ctrlLost = isBroken('numpad-ctrl-ignored');
+  if (!early && !late && !ctrlLost) return BINDINGS;
+  const rows = ctrlLost ? BINDINGS.filter((r) => !(/^Numpad/.test(r.code || '') && r.ctrl)) : BINDINGS; // planted break: the rows of Ctrl+numpad are gone, so Ctrl+Numpad 1 does nothing
+  return rows.map((r) => {
+    // planted break: H has its old meaning back
+    if (early && r.code === 'KeyH' && !r.alt && !r.shift) return { ...r, action: 'view.home' }; // (the old meaning of H)
+    // planted break: Numpad 1 to 4 choose the camera modes again, as they did before the owner's answer
+    if (late && /^Numpad[1-4]$/.test(r.code) && !r.ctrl) return { ...r, action: `camera.${CAMERA_MODES[Number(r.code.slice(6)) - 1]}` };
     return r;
   });
 }
 
-const NAMES = { Escape: 'Esc', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', ShiftLeft: 'Shift', ShiftRight: 'Shift', Home: 'Home' };
+const NAMES = { Escape: 'Esc', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', ShiftLeft: 'Shift', ShiftRight: 'Shift', Home: 'Home', NumpadDecimal: 'Numpad .', NumpadAdd: 'Numpad +', NumpadSubtract: 'Numpad -' };
 
 /** What a key is called on the Help panel. */
 export function keyName(code) {
@@ -221,11 +240,12 @@ export function createKeys({ bindings = defaultBindings() } = {}) {
       const r = rows.find((x) => x.held && takesKey(x, ev));
       return r ? r.action.slice(5) : null;
     },
-    /** A key went down (not a held one): run the action of its row. The repeat of a key held down does nothing. @returns {boolean} an action ran */
+    /** A key went down (not a held one): run the action of its row. The repeat of a key held down does nothing, except for the rows that say `repeats`. @returns {boolean} an action ran */
     key(ev) {
-      if (ev.repeat) return false;
       const r = rows.find((x) => !x.held && !x.raw && takesKey(x, ev));
-      return r ? dispatch(r.action, { event: ev, row: r }) : false;
+      if (!r) return false;
+      if (ev.repeat && (!r.repeats || isBroken('numpad-repeat-dropped'))) return false; // planted break: a held numpad key acts once
+      return dispatch(r.action, { event: ev, row: r });
     },
     /** A click or a drag from the platform input: `{ type: 'click' | 'drag', button, shift, ctrl, alt, ... }`. @returns {boolean} an action ran */
     pointer(g) {

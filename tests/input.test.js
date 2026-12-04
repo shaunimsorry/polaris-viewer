@@ -170,7 +170,6 @@ export const tests = [
     rule: async (ctx) => {
       const ways = [
         ['the key 1', (r) => r.key('keydown', 'Digit1')],
-        ['the numpad 1', (r) => r.key('keydown', 'Numpad1')],
         ['Home', (r) => r.key('keydown', 'Home')],
         ['the Orbit button', (r) => r.input.chooseMode('orbit')],
         ['the Home button', (r) => r.input.goHome()],

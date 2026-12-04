@@ -22,9 +22,11 @@
 import { createOutline } from '../core/outline.js';
 import { describeNode } from '../core/objects.js';
 import { keyIndex } from '../core/selection.js';
+import { sizeInPreset } from '../core/axes.js';
 import { visibilityOf } from '../core/visibility.js';
 import { isBroken } from '../core/testhooks.js';
 import { frameKeys, wireSelect } from './select.js';
+import { axisSettings } from './axis.js';
 import { make as makeIn } from './dom.js';
 
 /** A number in metres for the panel: three decimals, trailing zeros dropped. */
@@ -64,6 +66,7 @@ export function mountInfo(el, ctx) {
     outline.ready.catch((e) => { if (typeof ctx.notice === 'function') ctx.notice(`The selection outline is not available: ${e.message}`); });
   }
   const vis = visibilityOf(frame);
+  const axes = ctx.axisSettings || axisSettings(); // the axis names chosen (src/core/axes.js)
 
   // the page of the tab
   const empty = make('p', { className: 'info-empty', textContent: 'Click an object to see what it is.' });
@@ -178,7 +181,7 @@ export function mountInfo(el, ctx) {
     const tri = d.hasMesh ? d.triangles : d.subtreeTriangles;
     row('Triangles', `${tri.toLocaleString('en-US')}${d.hasMesh && d.children > 0 ? ` (${d.subtreeTriangles.toLocaleString('en-US')} with what is below)` : ''}`);
     if (d.children > 0) row('Children', String(d.children));
-    row('Size', d.box ? `${d.box.size.map(metres).join(' x ')} m` : 'no bounds');
+    row('Size', d.box ? `${(isBroken('info-size-ignores-preset') ? d.box.size : sizeInPreset(axes.get(), d.box.size)).map(metres).join(' x ')} m` : 'no bounds'); // in the axis preset's order: X, Y, Z of Blender's are glTF's x, -z, y (planted break: glTF's order)
     const pick = select.last();
     distanceEl = null;
     if (pick && pick.key === active) {
@@ -196,6 +199,7 @@ export function mountInfo(el, ctx) {
   const offs = [
     frame.on('selection', refresh),
     frame.on('swap', refresh),
+    axes.onChange(() => refresh()), // the size is shown in the axes the preset names
     vis.onChange(() => { visibilityRefreshes++; refresh(); }), // once for a whole Hide all or Isolate, however many nodes it changed
   ];
   if (typeof ctx.onFrame === 'function') offs.push(ctx.onFrame(updateDistance));
