@@ -80,6 +80,10 @@ limitations under the License.
   #axis g[data-axis]:focus-visible circle { stroke: #fff; stroke-width: 3; }
   #axis select { width: 96px; margin-top: 4px; padding: 2px 4px; font-size: 12px; }
   #measure { position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 14px; z-index: 5; display: none; }
+  #measure { text-align: center; min-width: 280px; }
+  #measure .m-text { font-size: 15px; font-weight: 600; }
+  #measure .m-parts { font: 13px ui-monospace, Consolas, monospace; color: var(--dim); margin: 2px 0 6px; min-height: 1.2em; white-space: pre; }
+  #measure .m-clear { padding: 2px 12px; font-size: 12px; }
   #help { position: fixed; left: 10px; top: var(--bar-h); width: min(440px, 94vw); max-height: calc(100vh - var(--bar-h) - 18px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 14px 8px; display: none; z-index: 10; }
   #help h3 { margin: 10px 0 4px; font-size: 14px; }
   #help p { margin: 6px 0; }
@@ -173,6 +177,7 @@ limitations under the License.
   <p>Walk is 1.4 m/s with the eye 1.6 m above the ground; Drive is 14 m/s with the eye 1.2 m above it; Free starts at 14 m/s and has no ground. Walk and Drive follow the ground under you and glide over steps. Choosing Walk or Drive from Orbit or Free starts you on the ground under the middle of the picture, looking the same way with the view levelled: a wall there puts you one metre in front of it, a roof there puts you on the roof, and the sky puts you under the point Orbit was turning round. Walk to Drive does not move you. The Home button and the list of cameras work as the keys do: the list cuts to a camera of the file.</p>
   <p>The axis widget at the top right shows the three axes as the camera sees them: click an end to look along that axis from that end, drag it to turn round the view, and use its list to choose what the axes are called (Blender, Maya, a Z-up, X-forward left-handed convention used by some game engines, or glTF; the choice is remembered). The names change only the labels: the widget, the names of the views, the size of an object. F, the Numpad views and Home leave Walk, Drive and Free for Orbit and give the mouse back. The Numpad keys always go to Blender's views, whatever the axis names are. A drag of the middle or right button does not work while the mouse is captured: press Esc first.</p>
   <p>The buttons Flat, Debug and the others after the camera modes choose how the picture is drawn: Flat is the plain picture, Debug colours the surfaces by what they are (the list beside it chooses by what). The last choice is remembered.</p>
+  <p>Measure (the button, or M) gives the distance between two points: click the first, then the second; a third click starts again. The readout at the bottom gives the distance in metres and the difference along each axis, named and signed as the axis names chosen say; a line and a label are drawn over the picture and follow the camera. Clear or Esc ends the measurement, as does turning Measure off or showing another file (a new version of the same file keeps it). A click on the sky does nothing, and a click while Measure is on does not select. The points are exact to a millimetre however far from the origin the file is; the readout says "(approx.)" when a point could not be made exact. Choosing Measure gives the mouse back and shows the Orbit view: it cannot pick while the mouse is captured.</p>
   <div id="keyHelp"></div>
   <h3>Watching the file</h3>
   <p>A file opened with Open GLB (or dropped on the page) in Chrome or Edge is watched: when you save it again, the new version replaces the old one within a fraction of a second, and the camera stays where it is. A file that is still being written is waited for, and one that fails to load leaves the picture as it was. The chip next to the buttons says what is happening, and the button beside it pauses the watching.</p>
@@ -192,7 +197,7 @@ limitations under the License.
   <div id="look" role="tabpanel" aria-labelledby="lookTab" hidden></div>
 </aside>
 <div id="axis" role="region" aria-label="Axes"></div>
-<div id="measure" role="status"></div>
+<div id="measure"></div>
 <div id="phases"></div>
 <div id="timer"></div>
 <div id="gpu"></div>

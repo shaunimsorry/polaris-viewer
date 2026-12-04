@@ -23,9 +23,9 @@ import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData, gridData, mixedScene } from './lib/synth.js';
 import { loadGlb } from '../src/core/gltf.js';
 import { Camera } from '../src/core/camera.js';
-import { createPicker, Picker, PickView, MAX_WAITING } from '../src/core/pick.js';
+import { createPicker, Picker, PickView, MAX_WAITING, refineHit } from '../src/core/pick.js';
 import { createSelection, keyIndex } from '../src/core/selection.js';
-import { nodeKey } from '../src/core/scenegraph.js';
+import { nodeKey, meshNodeBox } from '../src/core/scenegraph.js';
 import { isBroken } from '../src/core/testhooks.js';
 import { streetScene } from './probe.test.js';
 
@@ -127,6 +127,25 @@ function farScene(bx) {
   };
   w.scene([nodes.left, nodes.right]);
   return { bytes: w.build(), nodes };
+}
+
+const GRID_SIZE = { width: 160, height: 90 };
+const GRID_TURN = 0.5; // radians about the vertical: the node's rotation
+/** Where in the picture of `rotatedGridCamera` the grid is checked. */
+const SPOTS = [[80, 45], [20, 60], [100, 70], [140, 80], [60, 85], [120, 30], [30, 20], [90, 62], [50, 75], [75, 55], [30, 15], [135, 20], [40, 40], [110, 50], [130, 65], [25, 80]];
+
+/** A grid of 338 triangles (three clusters) 26 m across, its node 20 km from the origin and turned about the vertical, with the given index type. */
+function rotatedGrid(indexArray) {
+  const w = new GlbWriter();
+  const mesh = addMesh(w, gridData(13, 26), { material: material(w, [0.5, 0.6, 0.4]), indexArray });
+  const node = w.node({ name: 'grid', mesh, translation: FAR, rotation: [0, Math.sin(GRID_TURN / 2), 0, Math.cos(GRID_TURN / 2)] });
+  w.scene([node]);
+  return { bytes: w.build(), nodes: { grid: node } };
+}
+
+/** 14 m above the grid, looking straight down, with an eye an f32 would round by 1.7 mm. */
+function rotatedGridCamera() {
+  return cameraAt([badEye(FAR[0] + 0.3), badEye(FAR[1] + 14), badEye(FAR[2] + 0.2)], 0, -Math.PI / 2);
 }
 
 /** Two quads side by side at the origin, listed in the order given: the same picture, different work item numbers. */
@@ -613,6 +632,240 @@ export const tests = [
         ctx.eq(keys.get('#1'), box, 'the selection finds it');
         ctx.near(b.position[1], 2, 1e-3, 'the top of the box');
         ctx.assert(b.distance > 11.9 && b.distance < 12.1, `the distance to the top of the box (${b.distance})`);
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'pick: the exact point of a hit (the picked triangle read back, the f64 ray met with its plane, the node\'s f64 matrix) is right to 0.1 mm on a rotated node 20 km from the origin, with an f32 eye that is 1.7 mm out',
+    break: 'pick-refine-ignores-matrix',
+    rule: async (ctx) => {
+      const env = await open(ctx, rotatedGrid(Uint16Array), { ...GRID_SIZE });
+      try {
+        const cam = rotatedGridCamera();
+        env.frame.camera.setPose(cam.pose());
+        let seen = 0;
+        let worst = 0; // the largest miss of an f32 eye
+        for (const [px, py] of SPOTS) {
+          const want = onPlane(cam.eye, through(cam, GRID_SIZE, px + 0.5, py + 0.5), FAR[1]);
+          const r = await env.picker.request({ x: px + 0.3, y: py + 0.6, ...GRID_SIZE });
+          ctx.assert(r.hit, `pixel (${px}, ${py}): nothing was picked`);
+          const tri = await env.picker.triangleOf(r);
+          ctx.assert(tri !== null, `pixel (${px}, ${py}): the triangle could not be read back`);
+          const exact = refineHit(tri, r.eye, r.direction);
+          ctx.assert(exact !== null, `pixel (${px}, ${py}): the ray does not meet the plane of the triangle`);
+          ctx.assert(dist(exact, want) < 1e-4, `pixel (${px}, ${py}): the exact point is ${(dist(exact, want) / MM).toFixed(3)} mm from where the ray meets the ground`);
+          const f32 = refineHit(tri, r.eye.map(Math.fround), r.direction);
+          worst = Math.max(worst, dist(f32, want));
+          seen++;
+        }
+        ctx.assert(seen >= 8, `${seen} pixels were checked`);
+        ctx.assert(worst > MM, `an f32 eye is out by only ${(worst / MM).toFixed(2)} mm at worst: the test could not tell`);
+        ctx.eq((await env.picker.triangleOf({ hit: true })), null, 'an answer the picker did not make has no triangle');
+        ctx.eq((await env.picker.triangleOf(await env.picker.request({ x: -5, y: 5, ...GRID_SIZE }))), null, 'nor has an answer that hit nothing');
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'pick: the picked triangle read back is the one that was hit, for 16-bit and 32-bit indices, in the second and third cluster, and an answer for a scene that was replaced has none',
+    break: 'pick-refine-wrong-triangle',
+    rule: async (ctx) => {
+      for (const indexArray of [Uint16Array, Uint32Array]) {
+        const env = await open(ctx, rotatedGrid(indexArray), { ...GRID_SIZE });
+        try {
+          const cam = rotatedGridCamera();
+          env.frame.camera.setPose(cam.pose());
+          const n = 13;
+          const corner = (i, j) => [Math.fround((i / n - 0.5) * 26), 0, Math.fround((j / n - 0.5) * 26)];
+          let late = 0;
+          let seen = 0;
+          let odd = 0;
+          let last = null;
+          for (const [px, py] of SPOTS) {
+            const hit = onPlane(cam.eye, through(cam, GRID_SIZE, px + 0.5, py + 0.5), FAR[1]);
+            const rx = hit[0] - FAR[0];
+            const rz = hit[2] - FAR[2];
+            const local = [Math.cos(GRID_TURN) * rx - Math.sin(GRID_TURN) * rz, 0, Math.sin(GRID_TURN) * rx + Math.cos(GRID_TURN) * rz]; // the point in the grid's own axes
+            const u = (local[0] + 13) / 2;
+            const v = (local[2] + 13) / 2;
+            const i = Math.floor(u);
+            const j = Math.floor(v);
+            if (Math.abs((u - i) - (v - j)) < 0.05) continue; // too near a diagonal
+            const second = (v - j) < (u - i); // triangles of a cell: (a, c, d) and (a, d, b)
+            const want = (second ? [corner(i, j), corner(i + 1, j + 1), corner(i + 1, j)] : [corner(i, j), corner(i, j + 1), corner(i + 1, j + 1)]);
+            const r = await env.picker.request({ x: px + 0.3, y: py + 0.6, ...GRID_SIZE });
+            ctx.assert(r.hit, `${indexArray.name}, pixel (${px}, ${py}): nothing was picked`);
+            const tri = await env.picker.triangleOf(r);
+            ctx.assert(tri !== null, `${indexArray.name}, pixel (${px}, ${py}): the triangle could not be read back`);
+            ctx.eq(JSON.stringify(tri.local), JSON.stringify(want), `${indexArray.name}, pixel (${px}, ${py}): the corners of the triangle (cell ${i}, ${j}, number ${r.triangle})`);
+            ctx.near(tri.world[12], FAR[0], 1e-9, 'the matrix places the node at its translation');
+            if (r.triangle >= 128) late++;
+            if (r.triangle % 2 === 1) odd++;
+            seen++;
+            last = r;
+          }
+          ctx.assert(seen >= 8 && late >= 4 && odd >= 2, `${seen} pixels hit the grid, ${late} of them in the second or third cluster, ${odd} an odd triangle: the test would prove little`);
+          // the scene is replaced: an answer made for the old one has no triangle
+          const again = await parse(rotatedGrid(indexArray).bytes);
+          await env.frame.load(again.model, again.bin);
+          ctx.eq(await env.picker.triangleOf(last), null, 'the answer for the scene that was replaced');
+        } finally { env.done(); }
+      }
+    },
+  },
+  {
+    name: 'pick: the picked triangle read back lies under the point that was picked, for a strip, a fan, a list, 8-bit indices, interleaved positions, a mirrored node and a turned one',
+    break: 'pick-refine-wrong-triangle',
+    rule: async (ctx) => {
+      const file = mixedScene();
+      const env = await open(ctx, file);
+      try {
+        const f = env.frame;
+        const { model, graph } = f.scene;
+        for (const name of ['strip', 'fan', 'list', 'u8 quad', 'interleaved', 'wedge mirrored', 'box c']) {
+          const box = meshNodeBox(model, graph, file.nodes[name]);
+          const mid = [0, 1, 2].map((k) => (box.min[k] + box.max[k]) / 2);
+          mid[0] += 0.16 * (box.max[0] - box.min[0]); // off the middle: the middle of a fan, a strip or a quad is on an edge or a missing wedge
+          mid[1] += 0.12 * (box.max[1] - box.min[1]);
+          const eye = [mid[0] + 2, mid[1] + 6, mid[2] + 8];
+          const dir = mid.map((v, k) => v - eye[k]);
+          const len = Math.hypot(...dir);
+          f.camera.setPose({ eye, yaw: Math.atan2(-dir[0], -dir[2]), pitch: Math.asin(dir[1] / len) });
+          const r = await env.picker.request({ x: 32, y: 24 });
+          ctx.eq(r.name, name, `the node under the middle of the picture, looking at the middle of ${name}`);
+          const tri = await env.picker.triangleOf(r);
+          ctx.assert(tri !== null, `${name}: the triangle could not be read back`);
+          const p = refineHit(tri, r.eye, r.direction);
+          ctx.assert(p !== null && dist(p, r.position) < MM, `${name}: the exact point is ${p ? (dist(p, r.position) / MM).toFixed(3) : 'missing'} mm from the picked one`);
+          // the point is inside the triangle (up to a millimetre): the same side of each edge, in world space
+          const w = tri.local.map(([x, y, z]) => [0, 1, 2].map((k) => tri.world[k] * x + tri.world[4 + k] * y + tri.world[8 + k] * z + tri.world[12 + k]));
+          const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+          const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+          const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+          const normal = cross(sub(w[1], w[0]), sub(w[2], w[0]));
+          const nlen = Math.hypot(...normal);
+          for (let e = 0; e < 3; e++) {
+            const a = w[e];
+            const b = w[(e + 1) % 3];
+            const inside = dot(cross(sub(b, a), sub(p, a)), normal) / nlen / Math.hypot(...sub(b, a)); // the distance of the point from the edge's line, counted inside
+            ctx.assert(inside > -MM, `${name}: the point is ${(-inside / MM).toFixed(2)} mm outside edge ${e} of the triangle read back (triangle ${r.triangle})`);
+          }
+        }
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'pick: the exact point is kept only inside the picked triangle (to 2 mm) or within 3 mm of the pick\'s own point: a ray that meets a face\'s plane far from the face, at a grazing angle, gives no point',
+    break: 'refine-accepts-outside',
+    rule: async (ctx) => {
+      // the face is the square x 0 to 1, y -1 to 0 in the plane z = 0 (two triangles), 20 km out; the ray is 1 degree off vertical, so 1 mm along the plane is 57 mm along the ray
+      const world = Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...FAR, 1]);
+      const tris = [{ local: [[0, 0, 0], [1, 0, 0], [0, -1, 0]], world }, { local: [[1, 0, 0], [1, -1, 0], [0, -1, 0]], world }];
+      const dir = [0, -1, -Math.tan(Math.PI / 180)];
+      const at = (x, y) => [FAR[0] + x, FAR[1] + y, FAR[2]]; // a point of the plane z = 0
+      const from = (target) => target.map((v, k) => v - dir[k] * 10); // an eye 10 m away along the ray
+      const hit = (target, pick = null) => refineHit(tris[0], from(target), dir, pick);
+      const same = (a, b) => a !== null && dist(a, b) < 1e-6;
+      ctx.assert(same(hit(at(0.3, -0.3)), at(0.3, -0.3)), 'a ray that meets the triangle gives that point');
+      ctx.assert(same(hit(at(0.3, 0.0015)), at(0.3, 0.0015)), 'a ray that meets the plane 1.5 mm outside the triangle (past the edge y = 0) gives that point');
+      ctx.assert(same(hit(at(0.3, -0.0015)), at(0.3, -0.0015)), 'a ray 1.5 mm inside gives that point');
+      ctx.eq(hit(at(0.3, 0.005)), null, 'a ray that meets the plane 5 mm outside the triangle, and no pick point to compare with, gives none');
+      ctx.eq(hit(at(0.3, 0.0286)), null, 'a ray that meets it 28.6 mm outside (the GPU\'s pixel was 0.5 mm from the edge, given to this face) gives none');
+      ctx.eq(hit(at(0.3, 0.0286), at(0.3, 0.0286 - 0.0291)), null, 'the pick\'s own point 29 mm from it is no help');
+      ctx.assert(same(hit(at(0.3, 0.005), at(0.3, 0.003)), at(0.3, 0.005)), 'but with the pick\'s own point 2 mm from it, outside by 5 mm, the point is kept');
+      ctx.eq(hit(at(0.3, 0.005), at(0.3, 0.0005)), null, 'the pick\'s own point 4.5 mm from it: not kept');
+      ctx.assert(same(refineHit(tris[1], from(at(0.9, -0.5)), dir), at(0.9, -0.5)), 'the other triangle of the face: a point inside it');
+      ctx.eq(refineHit(tris[1], from(at(0.3, -0.2)), dir), null, 'a point of the plane that is inside the first triangle is outside the other one');
+    },
+  },
+  {
+    name: 'pick: refineHit gives no point when the ray is parallel to the plane of the triangle, or meets it behind the eye',
+    break: 'pick-refine-skips-null-checks',
+    rule: async (ctx) => {
+      const world = Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...FAR, 1]);
+      const tri = { local: [[0, 0, 0], [1, 0, 0], [0, 0, 1]], world }; // lies in the plane y = 0 (20 km up), x and z from 0 to 1
+      const on = [FAR[0] + 0.25, FAR[1], FAR[2] + 0.25]; // a point of the triangle
+      const above = [on[0], on[1] + 3, on[2]];
+      const below = [on[0], on[1] - 3, on[2]];
+      const got = refineHit(tri, above, [0, -1, 0]);
+      ctx.assert(got !== null && dist(got, on) < 1e-9, `a ray down from above meets the triangle (${got})`);
+      ctx.eq(refineHit(tri, above, [1, 0, 0]), null, 'a ray parallel to the plane');
+      ctx.eq(refineHit(tri, above, [0.3, 0, -0.7]), null, 'a ray parallel to the plane, along another way');
+      ctx.eq(refineHit(tri, above, [0, 1, 0]), null, 'a ray up, away from the plane: it meets it behind the eye');
+      ctx.eq(refineHit(tri, below, [0, -1, 0]), null, 'a ray down from below the plane: behind the eye too');
+      const up = refineHit(tri, below, [0, 1, 0]);
+      ctx.assert(up !== null && dist(up, on) < 1e-9, 'and a ray up from below meets it');
+    },
+  },
+  {
+    name: 'pick: the picked triangle read back from positions that were converted (a sparse accessor, copied to the pool as plain floats) is the one that was hit, with its displaced corner',
+    break: 'pick-refine-wrong-stride',
+    rule: async (ctx) => {
+      const w = new GlbWriter();
+      const b = boxData();
+      const moved = Float32Array.from([0.75, 0.5, 0.5]); // corner 7 (+x +y +z) is moved by a sparse accessor: the file's positions are not read in place
+      const pos = w.sparseAccessor({ base: b.positions, type: 'VEC3', indices: [7], values: moved });
+      const ind = w.accessor(b.indices, 'SCALAR', { target: 34963 });
+      const mesh = w.mesh([{ attributes: { POSITION: pos }, indices: ind, material: material(w, [0.6, 0.5, 0.4]) }]);
+      const node = w.node({ name: 'moved', mesh, translation: FAR, scale: [4, 4, 4] });
+      w.scene([node]);
+      const env = await open(ctx, { bytes: w.build(), nodes: { moved: node } }, { width: 64, height: 48 });
+      try {
+        const corner = (i) => (i === 7 ? Array.from(moved) : Array.from(b.positions.subarray(3 * i, 3 * i + 3)));
+        let seen = 0;
+        // looking down at the top of the box (y +0.5 of 4 m: 2 m above the middle), at several places of it
+        for (const [fx, fy] of [[20, 14], [44, 14], [20, 34], [44, 34], [32, 24], [28, 18], [38, 30]]) {
+          const cam = cameraAt([FAR[0], FAR[1] + 7, FAR[2]], 0, -Math.PI / 2);
+          env.frame.camera.setPose(cam.pose());
+          const r = await env.picker.request({ x: fx, y: fy, width: 64, height: 48 });
+          if (!r.hit) continue;
+          const tri = await env.picker.triangleOf(r);
+          ctx.assert(tri !== null, `pixel (${fx}, ${fy}): the triangle could not be read back`);
+          const want = [0, 1, 2].map((k) => corner(b.indices[3 * r.triangle + k]));
+          ctx.eq(JSON.stringify(tri.local), JSON.stringify(want), `pixel (${fx}, ${fy}): the corners of triangle ${r.triangle}`);
+          const point = refineHit(tri, r.eye, r.direction, r.position);
+          ctx.assert(point !== null && dist(point, r.position) < 3 * MM, `pixel (${fx}, ${fy}): the exact point is ${point ? (dist(point, r.position) / MM).toFixed(2) : 'missing'} mm from the picked one`);
+          seen++;
+        }
+        ctx.assert(seen >= 5, `${seen} pixels hit the box`);
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'pick: a file dropped while the picked triangle is being read back is not read from (no buffer is made after the scene was replaced; the read gives nothing), and the new file loads and picks',
+    break: 'pick-readback-alive-late',
+    rule: async (ctx) => {
+      const boxFile = (name, size) => {
+        const w = new GlbWriter();
+        const mesh = addMesh(w, boxData(), { material: material(w, [0.6, 0.5, 0.4]) });
+        const node = w.node({ name, mesh, scale: [size, size, size] });
+        w.scene([node]);
+        return { bytes: w.build(), nodes: { [name]: node } };
+      };
+      const env = await open(ctx, boxFile('first', 4), { width: 64, height: 48 });
+      try {
+        const above = { eye: [0, 10, 0], yaw: 0, pitch: -Math.PI / 2 };
+        env.frame.camera.setPose(above);
+        const r = await env.picker.request({ x: 32, y: 24, width: 64, height: 48 });
+        ctx.assert(r.hit && r.name === 'first', 'the first file is picked');
+        const second = await parse(boxFile('second', 6).bytes);
+        const dev = env.picker.device;
+        let made = 0;
+        const create = dev.createBuffer;
+        dev.createBuffer = function (desc) { if (desc && desc.label === 'pick triangle') made++; return create.call(this, desc); };
+        let loading;
+        let tri;
+        try {
+          const reading = env.picker.triangleOf(r); // the indices are being read back
+          loading = env.frame.load(second.model, second.bin); // the file is dropped meanwhile: the scene is cleared before that read comes back
+          tri = await reading;
+        } finally { dev.createBuffer = create; } // the device's own (the frame counts the buffers it makes by wrapping it)
+        await loading;
+        ctx.eq(tri, null, 'the triangle of the old file, read while it was replaced');
+        ctx.eq(made, 1, 'buffers made to read the triangle (the one for the indices; none for the corners after the scene was replaced)');
+        env.frame.camera.setPose(above);
+        const again = await env.picker.request({ x: 32, y: 24, width: 64, height: 48 });
+        ctx.assert(again.hit && again.name === 'second', `the new file is picked (${again.name})`);
+        ctx.assert((await env.picker.triangleOf(again)) !== null, 'and its triangle is read back');
       } finally { env.done(); }
     },
   },

@@ -65,7 +65,7 @@ The widget at the top right (not in a still) shows the three axes as the camera 
 | Z up, X forward (left-handed) | Z | X = glTF x, Y = glTF z, Z = glTF y (a left-handed system, as in the glTF importer of a game engine, read from its source and not yet tested live); a file's front faces +Y |
 | glTF | Y | +Z toward the viewer |
 
-The preset changes only labels: the widget, the names of the views the widget reads out, the order of an object's size in the Info tab, and later the differences the measure shows. The picture and the file never change. The keys do not follow the labels: the numpad always goes to Blender's views (Numpad 1 is the view Blender calls Front), whatever the preset. The choice is remembered by the browser. The list can be stepped through with the arrow keys; Enter or Esc gives the focus back to the page.
+The preset changes only labels: the widget, the names of the views the widget reads out, the order of an object's size in the Info tab, and the differences the measure shows. The picture and the file never change. The keys do not follow the labels: the numpad always goes to Blender's views (Numpad 1 is the view Blender calls Front), whatever the preset. The choice is remembered by the browser. The list can be stepped through with the arrow keys; Enter or Esc gives the focus back to the page.
 
 ### All keys and mouse buttons
 
@@ -86,7 +86,7 @@ The Help button lists every key and mouse route, made from the same table the vi
 | H, Alt+H, Shift+H | Hide the selected objects (and deselect them), show all objects, hide everything except the selected objects. |
 | F | Frame the selection, or everything shown when nothing is selected (hidden objects are left out). |
 | Z, Shift+Z | Next view mode; Wire on and off. |
-| T, N, M | The Objects panel on the left, the Info and Look panel on the right, Measure (not yet). The Objects panel and the Info tab work (see Selecting objects); the Look tab and Measure are placeholders for now. |
+| T, N, M | The Objects panel on the left, the Info and Look panel on the right, Measure (see Measuring). The Objects panel, the Info tab and Measure work; the Look tab is a placeholder for now. |
 | Left drag, middle drag | Turn round the view (Orbit). A press that moves less than 4 px is a click, one that moves 4 px or more is a drag. A middle drag in Walk, Drive or Free goes to Orbit first, but only while the mouse is not captured: with the mouse captured no press is read, so press Esc first. |
 | Left click, Shift+left click | Select the object under the pointer; Shift adds it to the selection, or takes it out when it is already selected. A click on the sky clears the selection. A press that moves 4 px or more is a drag, not a click, and no click picks while the mouse is captured (Walk, Drive, Free). |
 | Shift+middle drag, right drag | Pan: the picture follows the pointer (not while the mouse is captured). |
@@ -101,6 +101,16 @@ Click an object to select it. The selection is drawn with an orange outline in e
 - **Objects panel** (left panel, T): every node of the file as a tree, with a search box (it shows the nodes whose name holds the text, and the ones above them). A click selects, Shift or Ctrl+click adds or takes out, a double click frames. The eye in front of a row shows or hides that node and everything below it (a half eye: some of what is below is hidden). The list is drawn only for the rows on screen, so a file of 60,000 nodes stays smooth. With the list focused, Up, Down, Home and End move along the rows, Right opens a group and Left closes it, Enter selects, Space shows or hides the row (what a click on its eye does). Each row is read out with its name, how many children it has and whether it is hidden, and its place among its siblings.
 - What is selected and what is hidden is kept by node key: when the file is saved again and reloaded, the objects that are still in it stay selected and hidden. A different file starts with nothing selected and nothing hidden.
 - A group that was hidden as a whole stays hidden as a whole over a reload: a child that the new version of the file added to it is hidden too (once part of the group has been shown again, only what is hidden is remembered).
+
+### Measuring
+
+Measure (the button, or M) measures the distance between two points on the surfaces of the file. Choosing it gives the mouse back and shows the Orbit view, and nothing is picked while the mouse is captured.
+
+- **Click the first point, then the second.** A line joins them over the picture, with a label of the distance; the readout at the bottom of the page gives the distance in metres to the millimetre and the difference along each of the three axes, named, ordered and signed as the axis names chosen say (Blender's Y, for example, is glTF's -z). A third click starts a new measurement. A click on the sky does nothing, and while Measure is on a click does not select.
+- **Clear**, **Esc** and turning Measure off end the measurement; so does showing another file, because the points belong to the file they were picked in. A new version of the same file (saved again from Blender, say) keeps it: the points are positions in the world, not in the file's triangles.
+- The line and the label are drawn over the picture, not in it (a still does not have them), and follow the camera after every frame. A line that runs off the picture is cut at its edge, and the label stays on the part that shows, clear of the readout. The text of the readout (not the Clear button) is read out by a screen reader when it changes.
+- **Exact far from the origin.** A point is not read from the GPU's own numbers (they are 32-bit, up to 2 mm out 20 km from the origin). The triangle that was clicked is read back, and the point is where the ray through the pixel meets that triangle's plane, worked out in 64-bit from the numbers the file holds and the object's 64-bit matrix. A box edge of 10 m 20 km from the origin measures 10.000 m to within a millimetre. A refined point is kept only when it lies in the clicked triangle (to 2 mm) or within 3 mm of the GPU's own point; a pixel a millimetre from an edge can be given to the face on the other side, whose plane the ray may meet far away. When the point could not be refined (the read-back failed, or the refined point is not near the triangle) the GPU's own point is used, which can be a few millimetres out at 20 km (more at a grazing angle), and the readout says "(approx.)".
+- The point is where the ray through the middle of the clicked pixel meets the surface: to pick a corner, click as close to it as the picture allows (zoom in for a millimetre). There is no snapping to vertices yet.
 
 ### Notes about the file
 

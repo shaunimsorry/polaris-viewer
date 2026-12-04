@@ -35,6 +35,11 @@
 //   const picker = await createPicker(frame, { timing });   // timing: a ring over ['picker.cull', 'picker.draw'], or none
 //   const r = await picker.request({ x, y });                // pixel of the picture; { hit, key, name, position, ... }
 //
+// A point that is measured is refined in f64 (`picker.triangleOf(answer)` and `refineHit`): the depth buffer is f32 and the GPU's world
+// positions are f32 too (up to 2 mm out at 20 km), so a caller that wants the exact point reads back the three local positions of the picked
+// triangle (the numbers the file holds, from the pool) and meets the f64 ray through the pixel with the plane of that triangle, placed by the
+// node's f64 world matrix.
+//
 // x and y are pixels of the TARGET (`frame.size`: device pixels, not CSS pixels), counted from its top left corner; the pixel that
 // holds (x, y) is picked (floor), at its centre. From a mouse event the caller scales by the size of the canvas on the page:
 // `x = offsetX * canvas.width / rect.width`, `y = offsetY * canvas.height / rect.height` (rect = canvas.getBoundingClientRect()).
@@ -151,6 +156,59 @@ function snapshotCamera(camera) {
   const c = new Camera();
   c.setPose(camera.pose());
   return c;
+}
+
+// ------------------------------------------------------------ the exact point of a hit
+
+const ANSWERED = new WeakMap(); // an answer that hit -> { scene, revision }: the scene it was made for
+
+/** How far outside the picked triangle (past each edge's line) a refined point may lie, in metres: the GPU's own surfaces are up to about 2 mm out at 20 km. */
+export const REFINE_OUTSIDE = 0.002;
+/** How far from the pick's own point (the GPU's) a refined point outside the triangle may still lie, in metres. */
+export const REFINE_NEAR = 0.003;
+
+/**
+ * Where the ray from `eye` along `dir` meets the plane of a triangle, in f64. `tri` is what `Picker.triangleOf` gives: the three local
+ * positions and the node's world matrix (column-major, f64). The corners are placed by the matrix and taken relative to the eye before
+ * anything else is done with them, so nothing is lost to the size of the numbers.
+ *
+ * The point is kept only when it can be the one that was picked: inside the triangle (to `REFINE_OUTSIDE`, 2 mm, past each edge) or within
+ * `REFINE_NEAR` (3 mm) of `pickPoint`. The GPU's surfaces are f32, so at 20 km a pixel a millimetre from an edge can be given to the face on the
+ * other side of it; a face that the ray meets at a grazing angle would then put the point far away on its plane. Without `pickPoint` only the
+ * first test is made.
+ * @param {{ local: number[][], world: ArrayLike<number> }} tri
+ * @param {number[]} eye @param {number[]} dir the direction of the ray (any length, not zero)
+ * @param {number[] | null} [pickPoint] the point the pick itself gave (world, from the GPU)
+ * @returns {number[] | null} the point, or null when the ray is parallel to the plane, meets it behind the eye or far from the triangle
+ */
+export function refineHit(tri, eye, dir, pickPoint = null) {
+  const m = isBroken('pick-refine-ignores-matrix') ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] : tri.world; // planted break: the corners are taken for world positions
+  const rel = tri.local.map(([x, y, z]) => [0, 1, 2].map((k) => m[k] * x + m[4 + k] * y + m[8 + k] * z + m[12 + k] - eye[k]));
+  const e1 = [0, 1, 2].map((k) => rel[1][k] - rel[0][k]);
+  const e2 = [0, 1, 2].map((k) => rel[2][k] - rel[0][k]);
+  const n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const nlen = Math.hypot(...n);
+  const denom = dot(n, dir);
+  const checks = !isBroken('pick-refine-skips-null-checks'); // planted break: a parallel ray, or a plane behind the eye, still gives a point
+  if (checks && !(Math.abs(denom) > 1e-12 * nlen * Math.hypot(...dir))) return null;
+  const t = dot(n, rel[0]) / denom;
+  if (checks && !(t > 0)) return null;
+  const q = dir.map((v) => v * t); // the point, from the eye
+  if (!isBroken('refine-accepts-outside')) { // planted break: any meeting with the plane is taken
+    let inside = Infinity; // the distance of the point from the nearest edge's line, counted positive inside the triangle
+    for (let e = 0; e < 3; e++) {
+      const a = rel[e];
+      const ab = rel[(e + 1) % 3].map((v, k) => v - a[k]);
+      inside = Math.min(inside, dot(cross(ab, q.map((v, k) => v - a[k])), n) / nlen / Math.hypot(...ab));
+    }
+    if (!(inside >= -REFINE_OUTSIDE)) {
+      const off = pickPoint ? Math.hypot(eye[0] + q[0] - pickPoint[0], eye[1] + q[1] - pickPoint[1], eye[2] + q[2] - pickPoint[2]) : Infinity;
+      if (!(off <= REFINE_NEAR)) return null;
+    }
+  }
+  return [0, 1, 2].map((k) => eye[k] + q[k]);
 }
 
 // ---------------------------------------------------------------- ids to names
@@ -413,6 +471,7 @@ export class Picker {
       this._last = { roundTripMs, inFrustum: counters[0], drawn: counters[1] };
       const answerScene = isBroken('pick-stale-ids') ? frame.scene : scene; // planted break (with the check above): the new scene's tables read with the old scene's ids
       result = ids[0] > 0 && depth > 0 ? describe(answerScene, view, ids[0], ids[1], depth) : { hit: false, stale: false };
+      if (result.hit) ANSWERED.set(result, { scene: answerScene, revision: job.revision });
       result.roundTripMs = roundTripMs;
       result.inFrustum = counters[0];
       result.drawn = counters[1];
@@ -454,6 +513,63 @@ export class Picker {
     this._submitted = true;
     this._flying++;
     this._counts.maxInFlight = Math.max(this._counts.maxInFlight, this._flying);
+  }
+
+  /**
+   * The picked triangle's corners, for the exact point of a hit (`refineHit`): the three local positions as the pool holds them (f32, read back
+   * from the GPU: the indices first, then the corners) and the node's world matrix (f64). Never throws.
+   * @param {object} answer an answer of `request` that hit
+   * @returns {Promise<{ local: number[][], world: Float64Array } | null>} null for an answer that did not hit, one made for a scene that is not
+   *   the one shown now, or when the read fails
+   */
+  async triangleOf(answer) {
+    const made = answer && ANSWERED.get(answer);
+    const frame = this.frame;
+    const alive = () => made && !this.disposed && !this._gone() && frame.scene === made.scene && frame.revisions.scene === made.revision && !frame.loading;
+    if (!alive()) return null;
+    const dev = this.device;
+    const scene = made.scene;
+    // `parts`: ranges of one pool page in words, `{ word, count }`; the words of all of them come back in one list
+    const read = async (page, parts) => {
+      if (!isBroken('pick-readback-alive-late') && !alive()) throw new Error('the scene changed'); // before a buffer is made, at every step: a file dropped meanwhile must not be read from (planted break: only the first step checks)
+      const total = parts.reduce((n, p) => n + p.count, 0);
+      const buf = dev.createBuffer({ label: 'pick triangle', size: total * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      try {
+        const enc = dev.createCommandEncoder({ label: 'pick triangle' });
+        let at = 0;
+        for (const p of parts) { enc.copyBufferToBuffer(scene.pool.pages[page].buffer, p.word * 4, buf, at * 4, p.count * 4); at += p.count; }
+        dev.queue.submit([enc.finish()]);
+        await buf.mapAsync(GPUMapMode.READ);
+        const words = new Uint32Array(buf.getMappedRange().slice(0));
+        buf.unmap();
+        return words;
+      } finally { buf.destroy(); }
+    };
+    try {
+      const u = scene.tables.prims.u32; // the prim record, as the shaders read it (scene.wgsl `Prim`)
+      const at = answer.primSlot * 8;
+      const posPage = u[at] & 0xffff;
+      const idxPage = u[at] >>> 16;
+      const posBase = u[at + 1]; // in words
+      const posStride = isBroken('pick-refine-wrong-stride') ? 4 : u[at + 2]; // in words (planted break: the positions are taken to be vec4)
+      const idxByte = u[at + 3];
+      const kind = u[at + 5] & 3; // 0 no index, 1 u16, 2 u32
+      const first = 3 * (isBroken('pick-refine-wrong-triangle') ? 0 : answer.triangle); // planted break: the first triangle of the primitive, not the one picked
+      let vertex;
+      if (kind === 0) vertex = [first, first + 1, first + 2];
+      else if (kind === 2) vertex = Array.from(await read(idxPage, [{ word: (idxByte >> 2) + first, count: 3 }]));
+      else {
+        const byte = idxByte + first * 2;
+        const w = await read(idxPage, [{ word: byte >> 2, count: 2 }]); // three 16-bit indices are 6 bytes, which lie in two words
+        vertex = [0, 1, 2].map((k) => { const b = byte + 2 * k; return (w[(b >> 2) - (byte >> 2)] >>> ((b & 2) * 8)) & 0xffff; });
+      }
+      const words = await read(posPage, vertex.map((v) => ({ word: posBase + v * posStride, count: 3 })));
+      if (!alive()) return null;
+      const local = [0, 1, 2].map((i) => Array.from(new Float32Array(words.buffer, i * 12, 3)));
+      return { local, world: Float64Array.from(scene.graph.world.subarray(16 * answer.node, 16 * answer.node + 16)) };
+    } catch {
+      return null;
+    }
   }
 
   dispose() {
