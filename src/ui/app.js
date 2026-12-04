@@ -43,6 +43,7 @@ import { mountLookPanel } from './lookpanel.js';
 import { mountAxis } from './axis.js';
 import { mountMeasure } from './measure.js';
 import { registerNavKeys } from './navkeys.js';
+import { registerWalkEntry } from './walkentry.js';
 import { createHooks, createPanelContext } from './panelcontext.js';
 import { createPicker } from '../core/pick.js';
 import { createSelection } from '../core/selection.js';
@@ -414,6 +415,7 @@ async function start() {
   mountAxis($('axis'), panelContext);
   mountMeasure($('measure'), panelContext);
   registerNavKeys(keys, panelContext);
+  registerWalkEntry(panelContext);
 
   const timer = createFrameTimer($('timer'), frame);
   toggle($('timerBtn'), $('timer'), (on) => timer.show(on));
