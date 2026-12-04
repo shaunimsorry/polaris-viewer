@@ -40,6 +40,7 @@ import { createModeBar, createNotesBadge, wireLoadNotes } from './viewmodes.js';
 import { mountTree } from './tree.js';
 import { mountInfo } from './info.js';
 import { mountLookPanel } from './lookpanel.js';
+import { wireStartSun } from '../core/look.js';
 import { mountAxis } from './axis.js';
 import { mountMeasure } from './measure.js';
 import { registerNavKeys } from './navkeys.js';
@@ -380,6 +381,7 @@ async function start() {
   modeBar.restore();
   const notes = createNotesBadge({ button: $('notesBtn'), panel: $('notes') });
   wireLoadNotes(frame, notes);
+  wireStartSun(frame); // a file's directional light sets the start sun on first open (before any file is opened)
   app.notes = notes;
 
   // the containers of the panels, shown with the buttons and with T and N and M; their modules fill them
