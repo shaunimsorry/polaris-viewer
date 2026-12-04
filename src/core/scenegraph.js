@@ -229,3 +229,25 @@ export function groupTotals(model, graph) {
   }
   return out;
 }
+
+/**
+ * The identity key of node `i` (architecture note, section 3.4): the names from the scene root down,
+ * joined with "/". An unnamed node is `#<its position among its siblings>`; siblings that share a name
+ * are `name[k]`, k counting from 0 in order.
+ */
+export function nodeKey(model, graph, i) {
+  const parts = [];
+  for (let at = i; at >= 0; at = model.nodes[at].parent) {
+    const parent = model.nodes[at].parent;
+    const siblings = parent < 0 || !graph.live[parent] ? graph.roots : model.nodes[parent].children;
+    const name = model.nodes[at].name;
+    if (name === '') {
+      parts.push(`#${siblings.indexOf(at)}`);
+    } else {
+      const same = siblings.filter((s) => model.nodes[s].name === name);
+      parts.push(same.length > 1 && !isBroken('nodekey-ignores-duplicates') ? `${name}[${same.indexOf(at)}]` : name);
+    }
+    if (siblings === graph.roots) break;
+  }
+  return parts.reverse().join('/');
+}

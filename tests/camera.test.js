@@ -16,7 +16,7 @@
 
 import { loadGlb } from '../src/core/gltf.js';
 import { buildGraph, coreBox } from '../src/core/scenegraph.js';
-import { Camera, fileCameras } from '../src/core/camera.js';
+import { Camera, fileCameras, startViewOf } from '../src/core/camera.js';
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData } from './lib/synth.js';
 
@@ -46,15 +46,19 @@ export const tests = [
       const box = coreBox(model, graph);
       ctx.eq(box.count, 31, 'mesh nodes counted');
       ctx.assert(box.max[0] < 12 && box.min[0] > -12, `the core box spans x ${box.min[0]}..${box.max[0]}; the outlier is not ignored`);
+      // the camera state is eye, yaw and pitch; the point an orbit turns round comes with the start view, not with the camera
+      const view = startViewOf({ cameras: [], box }, 16 / 9);
+      ctx.eq(view.kind, 'box');
       const cam = new Camera();
       ctx.eq(cam.startView({ cameras: [], box }, 16 / 9), 'box');
-      ctx.assert(Math.hypot(...cam.target) < 12, `the view target ${cam.target} is not at the crowd`);
-      ctx.assert(cam.distance > 5 && cam.distance < 80, `distance ${cam.distance} does not frame a 20 m crowd`);
-      // 35 degrees up, 45 degrees round, looking at the target
-      ctx.near(cam.elevation, 35 * Math.PI / 180, 1e-9, 'elevation');
-      ctx.near(cam.azimuth, Math.PI / 4, 1e-9, 'azimuth');
+      ctx.assert(Math.hypot(...view.pivot) < 12, `the view target ${view.pivot} is not at the crowd`);
+      ctx.assert(view.distance > 5 && view.distance < 80, `distance ${view.distance} does not frame a 20 m crowd`);
+      // 35 degrees up, 45 degrees round, looking at the target: pitch is minus the elevation of the eye
+      ctx.near(-cam.pitch, 35 * Math.PI / 180, 1e-9, 'elevation');
+      ctx.near(cam.yaw, Math.PI / 4, 1e-9, 'azimuth');
       const e = cam.eye;
-      ctx.assert(e[1] > cam.target[1], 'the eye is above the target');
+      ctx.assert(e[1] > view.pivot[1], 'the eye is above the target');
+      ctx.near(Math.hypot(e[0] - view.pivot[0], e[1] - view.pivot[1], e[2] - view.pivot[2]), view.distance, 1e-6, 'the eye is the distance from the target');
     },
   },
   {

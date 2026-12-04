@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // The viewer page (index.html): opens a GLB from a file picker, drag and drop, or ?file=<url>,
-// draws it with the flat renderer, and offers a minimal look-around (drag, wheel, Home).
+// draws it with the flat renderer, and lets you orbit, walk, drive and fly through it (see the Help panel).
 // Address options: ?file=<url>, ?msaa=1 (no multisampling), ?occlusion=0 (no occlusion culling).
 // It is a thin shell: everything it draws with lives in src/core and src/render.
 
@@ -21,12 +21,13 @@ import { requestGpu, NoWebGpuError, TimestampRing } from '../platform/gpu.js';
 import { loadShaders } from '../platform/shaders.js';
 import { createCanvasTarget } from '../platform/canvas.js';
 import { wireFileInputs, fileParameter, checkFileUrl } from '../platform/files.js';
-import { wireOrbit } from '../platform/input.js';
+import { wireInput } from '../platform/input.js';
 import { openSource } from '../platform/source.js';
 import { loadGlb } from '../core/gltf.js';
 import { createFrame, TIMED_PASSES } from '../core/frame.js';
 import { createFlatRenderer } from '../render/flat/index.js';
 import { createFrameTimer } from './frametimer.js';
+import { wireCameraList } from './cameralist.js';
 import { renderGpuPanel, loadPreference } from './gpupanel.js';
 
 const $ = (id) => document.getElementById(id);
@@ -119,6 +120,7 @@ async function openInput(input, label) {
       loadedAt: tLoaded - t0,
     };
     app.last = { phases: p, info, warnings: model.warnings.slice(), name: label, bytes: source.size };
+    if (app.fillCameras) { app.fillCameras(); app.input.release(); app.input.leaveLock(); document.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === frame.flycam.mode))); }
     $('title').textContent = `${label}: ${info.nodes.toLocaleString('en-US')} nodes, ${info.triangles.toLocaleString('en-US')} triangles, ${info.clusters.toLocaleString('en-US')} clusters, opened in ${(p.total).toFixed(0)} ms`;
     $('phases').textContent = phaseText(p);
     if (info.skipped.length) console.warn(`${info.skipped.length} primitive(s) not drawn:`, info.skipped.slice(0, 5));
@@ -159,24 +161,38 @@ async function start() {
   const canvas = $('canvas');
   const { format, target, resize } = createCanvasTarget(canvas, gpu.device);
   const timing = gpu.timestamps ? new TimestampRing(gpu.device, TIMED_PASSES) : null;
+  const probeTiming = gpu.timestamps ? new TimestampRing(gpu.device, ['cull', 'draw']) : null;
   const options = new URLSearchParams(location.search);
   const frame = await createFrame({
-    device: gpu.device, shaders, format, msaa: options.get('msaa') === '1' ? 1 : 4, occlusion: options.get('occlusion') !== '0', timing, mem: gpu.mem,
+    device: gpu.device, shaders, format, msaa: options.get('msaa') === '1' ? 1 : 4, occlusion: options.get('occlusion') !== '0', timing, probeTiming, mem: gpu.mem,
+    onNotice: addNotice,
     renderers: { flat: createFlatRenderer },
   });
   app.frame = frame;
   frame.setTarget(target);
   await frame.warm();
   frame.start({ request: (fn) => requestAnimationFrame(fn), cancel: (id) => cancelAnimationFrame(id) });
-  wireOrbit(canvas, frame.camera, () => frame.invalidate());
   new ResizeObserver(() => { if (resize()) frame.setTarget(target); }).observe(canvas);
+
+  // camera modes: buttons and the 1 2 3 4 keys; Home (button, Home key, H) is the start view
+  const modeButtons = [...document.querySelectorAll('[data-mode]')];
+  const syncMode = () => { for (const b of modeButtons) b.setAttribute('aria-pressed', String(b.dataset.mode === frame.flycam.mode)); };
+  const chooseMode = (mode) => { frame.setMode(mode); syncMode(); };
+  const goHome = () => { if (frame.home()) syncMode(); };
+  // the keys, the buttons and Home all go through the input, which gives the mouse capture back when the mode becomes orbit
+  for (const b of modeButtons) b.addEventListener('click', () => app.input.chooseMode(b.dataset.mode));
+  app.input = wireInput(canvas, { mode: () => frame.flycam.mode, flycam: frame.flycam, onMode: chooseMode, onHome: goHome, onChange: () => frame.wake() });
+  frame.intents = app.input;
+  app.chooseMode = app.input.chooseMode;
+  syncMode();
 
   const timer = createFrameTimer($('timer'), frame);
   toggle($('timerBtn'), $('timer'), (on) => timer.show(on));
-  $('home').addEventListener('click', () => {
-    const info = frame.scene.info;
-    if (info) { frame.camera.startView({ cameras: info.cameras, box: info.box }, frame.aspect); frame.invalidate(); }
-  });
+  toggle($('helpBtn'), $('help'));
+  $('home').addEventListener('click', () => app.input.goHome());
+  const cameraList = wireCameraList($('cameras'), (i) => frame.useCameraAt(i));
+  app.fillCameras = () => cameraList.fill(frame.cameraNames()); // the cameras of the open file, by node name
+  app.fillCameras();
   wireFileInputs({ input: $('file'), dropTarget: document.body, onFile: (f) => openInput(f, f.name).catch(() => {}) });
   document.body.addEventListener('dragover', () => document.body.classList.add('dragging'));
   for (const ev of ['dragleave', 'drop']) document.body.addEventListener(ev, () => document.body.classList.remove('dragging'));

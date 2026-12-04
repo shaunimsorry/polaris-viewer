@@ -21,10 +21,11 @@ const FILES = {
   cull: '../core/wgsl/cull.wgsl',
   occlusion: '../core/wgsl/occlusion.wgsl',
   pyramid: '../core/wgsl/pyramid.wgsl',
+  probe: '../core/wgsl/probe.wgsl',
   flat: '../render/flat/flat.wgsl',
 };
 
-/** @returns {Promise<{ scene: string, bounds: string, cull: string, occlusion: string, pyramid: string, flat: string }>} */
+/** @returns {Promise<{ scene: string, bounds: string, cull: string, occlusion: string, pyramid: string, probe: string, flat: string }>} */
 export async function loadShaders() {
   const out = {};
   await Promise.all(Object.entries(FILES).map(async ([name, rel]) => {

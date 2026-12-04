@@ -17,6 +17,23 @@ Options (give them to `start-polaris.cmd` after the name, or to `tools/helper.py
 
 Opening `index.html` straight from a folder does not work, because browsers do not let a page loaded from a file load its own modules. The page tells you so and points to `start-polaris.cmd`.
 
+## Controls
+
+The buttons at the top choose the camera mode; the keys 1 to 4 do the same.
+
+| Mode (key) | What it does |
+|---|---|
+| Orbit (1) | Drag to turn round the view, wheel to move in and out. |
+| Walk (2) | 1.4 m/s, eye 1.6 m above the ground. |
+| Drive (3) | 14 m/s, eye 1.2 m above the ground. |
+| Free (4) | Flies along the view direction with no ground. Starts at 14 m/s; the wheel changes the speed. |
+
+- In Walk, Drive and Free, click the view to capture the mouse and move it to look. Esc gives the mouse back.
+- W A S D or the arrow keys move; in Free, E goes up and Q goes down. Hold Shift for ten times the speed.
+- Walk and Drive follow the ground under you and glide over steps. Walls are not solid yet: you can walk and fly through them.
+- Home (button, the Home key or H) returns to the start view. The list of cameras cuts to a camera of the file, by the name of its node.
+- The Frame timer shows the mode, the speed, the eye height above the ground and what the ground check costs.
+
 ## Requirements
 
 - Windows.

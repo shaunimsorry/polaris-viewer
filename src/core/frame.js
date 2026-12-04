@@ -28,6 +28,8 @@
 import { Scene } from './scene.js';
 import { Culler } from './cull.js';
 import { warmupModel } from './warm.js';
+import { Probe } from './probe.js';
+import { FlyCam } from './flycam.js';
 import { Camera, DEFAULT_LOOK, FRAME_UNIFORM_BYTES, backgroundColour, depthConvention, packFrame } from './camera.js';
 import { isBroken } from './testhooks.js';
 
@@ -37,12 +39,15 @@ export const TIMED_PASSES = ['cull', 'draw', 'pyramid0', 'pyramid', 'cull2', 'dr
 /**
  * @param {object} opts
  * @param {GPUDevice} opts.device
- * @param {{ scene: string, bounds: string, cull: string, occlusion: string, pyramid: string, flat: string }} opts.shaders WGSL texts
+ * @param {{ scene: string, bounds: string, cull: string, occlusion: string, pyramid: string, probe: string, flat: string }} opts.shaders WGSL texts
  * @param {string} opts.format colour format of the target
  * @param {{ [name: string]: () => object }} opts.renderers renderer factories; the first is active
  * @param {number} [opts.msaa] 4 by default
  * @param {boolean} [opts.occlusion] two-phase culling against a depth pyramid; true by default
  * @param {object} [opts.timing] timestamp ring (src/platform/gpu.js) over TIMED_PASSES, or null
+ * @param {object} [opts.probeTiming] timestamp ring over ['cull', 'draw'] for the ground probe, or null
+ * @param {() => number} [opts.now] clock in milliseconds (performance.now by default)
+ * @param {(text: string) => void} [opts.onNotice] told something the user should see (the ground probe could not be made)
  * @param {object} [opts.mem] byte accounting from src/platform/gpu.js (for stats only)
  * @param {object} [opts.sceneOptions] passed to the Scene (pageBytes, maxPages)
  */
@@ -71,10 +76,20 @@ export class Frame {
     this.msaa = opts.msaa || 4;
     this.occlusion = opts.occlusion !== false;
     this.timing = opts.timing || null;
+    this.probeTiming = opts.probeTiming || null;
+    this.now = opts.now || (() => performance.now());
+    this.onNotice = opts.onNotice || null;
+    this.disposed = false;
     this.mem = opts.mem || null;
     this.factories = opts.renderers;
     this.look = { ...DEFAULT_LOOK };
     this.camera = new Camera();
+    this.flycam = new FlyCam(this.camera);
+    this.intents = null; // the page's input: { read(): intents, active(): boolean }
+    this.probe = null; // the ground probe, made when walking or driving first needs it
+    this._probeInit = null;
+    this._dirty = false; // something other than the camera changed: draw on the next tick
+    this._lastTickMs = null; // the clock at the last tick of a run of ticks; null when the loop was idle
     this.depth = depthConvention();
     this.target = null;
     this.scene = null;
@@ -143,7 +158,13 @@ export class Frame {
     this.renderFrame();
     await this.whenIdle();
     this.scene.reset();
-    this.culler.configure(0);
+    this._configureCullers(0);
+  }
+
+  /** The cull buffers of the view and, when it exists, of the ground probe, for `numWork` work items. */
+  _configureCullers(numWork) {
+    this.culler.configure(numWork);
+    if (this.probe) this.probe.configure(numWork);
   }
 
   /**
@@ -166,7 +187,7 @@ export class Frame {
   _clearScene() {
     if (isBroken('load-reset-skipped')) return;
     this.scene.reset();
-    this.culler.configure(0);
+    this._configureCullers(0);
   }
 
   async _load(model, bin, onPhase, resetOnlyIfShown = false) {
@@ -182,9 +203,9 @@ export class Frame {
     const phases = {};
     try {
       info = await this.scene.load(model, bin, { onPhase: (n, ms) => { phases[n] = ms; if (onPhase) onPhase(n, ms); } });
-      this.culler.configure(this.scene.numWork);
+      this._configureCullers(this.scene.numWork);
       this.renderer.sceneChanged({ structure: true });
-      this.camera.startView({ cameras: info.cameras, box: info.box }, this.aspect);
+      this.flycam.home({ cameras: info.cameras, box: info.box }, this.aspect);
       this.loadPhases = phases;
       await dev.queue.onSubmittedWorkDone();
     } catch (e) {
@@ -302,6 +323,12 @@ export class Frame {
 
   /** Something changed: draw again on the next tick. Does nothing until `start`. */
   invalidate() {
+    this._dirty = true;
+    this.wake();
+  }
+
+  /** Run the next tick without asking for a picture (a probe answered, a key went down): it draws if the camera moved. */
+  wake() {
     if (!this.scheduler || this.tickId !== null) return;
     this.tickId = this.scheduler.request(() => this._tick());
   }
@@ -309,10 +336,130 @@ export class Frame {
   _tick() {
     this.tickId = null;
     if (!this.target || this.loading) return; // a load ends with `invalidate`
-    const before = this.lastRendered;
-    this.renderFrame();
-    // keep going while the camera moves: it changed since the previous picture
-    if (before !== this.camera.revision) this.invalidate();
+    const now = this.now();
+    const dt = this._lastTickMs === null ? 0 : (now - this._lastTickMs) / 1000; // a new run of ticks starts standing still
+    this._lastTickMs = now;
+    this.stepFly(dt, now);
+    const moved = this.camera.revision !== this.lastRendered;
+    if (this._dirty || moved || isBroken('frame-idle-redraws')) { // planted break: a tick draws even when nothing changed
+      this._dirty = false;
+      this.renderFrame();
+    }
+    // keep going while the camera moves, the eye height eases, a probe is owed, or a key is held
+    const fc = this.flycam;
+    const held = fc.mode !== 'orbit' && this.intents !== null && this.intents.active();
+    if (moved || held || this._flyBusy()) this.wake();
+    else if (!isBroken('tick-first-dt-not-zero')) this._lastTickMs = null; // planted break: the next run of ticks starts with the time that passed while idle
+  }
+
+  // ----------------------------------------------------------- fly camera and ground probe
+
+  /** The fly camera has something to do although nothing moves: its eye height eases, or a probe is owed (and can be asked). */
+  _flyBusy() {
+    if (this.probe === null || !this.probe.ready) return false;
+    const fc = this.flycam;
+    if (isBroken('tick-stops-while-easing')) return fc.busy() && !fc.easing; // planted break: the loop stops in the middle of an ease
+    if (isBroken('tick-ignores-owed-probe')) return fc.easing; // planted break: a probe that is owed does not keep the loop going
+    return fc.busy();
+  }
+
+  /**
+   * One step of the fly camera: the page's intents (or none) for `dt` seconds, then the ground probe when
+   * the camera wants one. Returns whether the camera moved. The frame loop calls this once per tick.
+   */
+  stepFly(dt, nowMs = this.now()) {
+    const fc = this.flycam;
+    const intents = this.intents ? this.intents.read() : undefined;
+    const moved = fc.update(dt, intents);
+    this.askProbe(nowMs);
+    return moved;
+  }
+
+  /**
+   * Send a ground probe if the fly camera wants one now and none is in flight. Returns the promise of the
+   * answer, or null when nothing was sent. The answer goes to the fly camera and wakes the loop.
+   */
+  askProbe(nowMs = this.now()) {
+    const fc = this.flycam;
+    const probe = this.probe;
+    if (!probe || !probe.ready || probe.busy || this.loading || !fc.followsGround) return null;
+    const query = fc.probeQuery(nowMs);
+    if (!query) return null;
+    fc.probeSent(nowMs, query);
+    return probe.request(this.scene, query).then(
+      (r) => { fc.probeResult(r ? r.y : null); this.wake(); return r; },
+      () => { fc.probeResult(null); },
+    );
+  }
+
+  /**
+   * Make the ground probe (once; compiles its pipelines). Resolves when it is ready to be asked, or to null
+   * when the frame was disposed meanwhile; rejects when the probe could not be made.
+   */
+  ensureProbe() {
+    if (!this._probeInit) {
+      this._probeInit = (async () => {
+        const probe = new Probe(this.device, this.shaders, { timing: this.probeTiming });
+        try {
+          await probe.init(this.scene, this.frameLayout, { mainCuller: this.culler });
+        } catch (e) {
+          probe.dispose(); // what init had made before it failed
+          throw e;
+        }
+        if (this.disposed && !isBroken('probe-init-leaks-after-dispose')) { probe.dispose(); return null; } // planted break: the probe made after dispose is kept
+        probe.configure(this.scene.numWork);
+        this.probe = probe;
+        this.wake();
+        return probe;
+      })();
+    }
+    return this._probeInit;
+  }
+
+  /** Choose the camera mode ('orbit', 'walk', 'drive', 'free'); walking and driving make the probe ready. */
+  setMode(mode) {
+    const changed = this.flycam.setMode(mode);
+    if (this.flycam.followsGround) {
+      this.ensureProbe().catch((e) => {
+        // without a probe the eye never follows the ground: say so (the picture alone would not)
+        if (!isBroken('probe-failure-silent')) this._notice(`The ground check could not be set up (${(e && e.message) || e}): walking and driving will not follow the ground.`);
+      });
+    }
+    this.invalidate();
+    return changed;
+  }
+
+  _notice(text) { if (this.onNotice) this.onNotice(text); }
+
+  /** Back to the start view (orbit mode). */
+  home() {
+    const info = this.scene.info;
+    if (!info) return false;
+    this.flycam.home({ cameras: info.cameras, box: info.box }, this.aspect);
+    this.invalidate();
+    return true;
+  }
+
+  /** The cameras of the open file, by name (node name, or identity key when it has none). */
+  cameraNames() {
+    return this.scene.info ? this.scene.info.cameras.map((c) => c.name) : [];
+  }
+
+  /** Cut to the camera at `index` of the list `cameraNames()` gives (the list may repeat a name). */
+  useCameraAt(index) {
+    const info = this.scene.info;
+    if (!info || !info.cameras[index]) return false;
+    this.flycam.jump(info.cameras[index]);
+    this.invalidate();
+    return true;
+  }
+
+  /** Cut to a camera of the open file by name. @returns {boolean} whether there is one of that name */
+  useCamera(name) {
+    const info = this.scene.info;
+    if (!info || !this.flycam.useCamera(info.cameras, name)) return false;
+    this.invalidate();
+    return true;
   }
 
   /** Resolves when the work submitted so far is done on the GPU. */
@@ -331,11 +478,20 @@ export class Frame {
       gpuBytes: this.mem ? this.mem.bytes : null,
       load: this.loadPhases,
       scene: this.scene.info,
+      fly: {
+        mode: this.flycam.mode,
+        speed: this.flycam.baseSpeed(),
+        fast: this.flycam.fast,
+        eyeAboveGround: this.flycam.eyeAboveGround(),
+      },
+      probe: this.probe ? this.probe.stats() : null,
     };
   }
 
   dispose() {
-    this.stop();
+    this.disposed = true;
+    if (!isBroken('frame-dispose-keeps-running')) this.stop(); // planted break: the loop is left to run
+    if (this.probe) this.probe.dispose();
     this.renderer.dispose();
     this.culler.dispose();
     this.scene.dispose();

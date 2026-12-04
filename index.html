@@ -36,6 +36,14 @@ limitations under the License.
   #message h2 { margin: 0 0 8px; font-size: 16px; }
   #message p { margin: 6px 0; }
   #warn { position: fixed; left: 10px; bottom: 10px; white-space: pre-line; max-width: min(720px, 94vw); background: var(--panel); border: 1px solid var(--warn); color: var(--warn); border-radius: 6px; padding: 5px 11px; display: none; }
+  .modes { display: inline-flex; gap: 0; }
+  .modes .btn { border-radius: 0; margin-left: -1px; }
+  .modes .btn:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+  .modes .btn:last-child { border-radius: 0 6px 6px 0; }
+  select.btn { max-width: 220px; }
+  #help { position: fixed; left: 10px; top: 52px; width: min(440px, 94vw); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 14px 8px; display: none; }
+  #help h3 { margin: 10px 0 4px; font-size: 14px; }
+  #help p { margin: 6px 0; }
   #timer, #gpu, #phases { position: fixed; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font: 12px/1.5 ui-monospace, Consolas, monospace; display: none; }
   #timer { right: 10px; bottom: 10px; min-width: 250px; }
   #phases { left: 10px; bottom: 46px; white-space: pre; }
@@ -57,7 +65,15 @@ limitations under the License.
 <div id="bar">
   <label class="btn" for="file">Open GLB</label>
   <input id="file" type="file" accept=".glb,model/gltf-binary" hidden>
-  <button class="btn" id="home" type="button" title="Back to the start view">Home</button>
+  <button class="btn" id="home" type="button" title="Back to the start view (Home or H)">Home</button>
+  <span class="modes" role="group" aria-label="Camera mode">
+    <button class="btn" data-mode="orbit" type="button" aria-pressed="true" title="Drag to turn round the view, wheel to move in and out (key 1)">Orbit</button>
+    <button class="btn" data-mode="walk" type="button" aria-pressed="false" title="Walk at 1.4 m/s, eye 1.6 m above the ground (key 2)">Walk</button>
+    <button class="btn" data-mode="drive" type="button" aria-pressed="false" title="Drive at 14 m/s, eye 1.2 m above the ground (key 3)">Drive</button>
+    <button class="btn" data-mode="free" type="button" aria-pressed="false" title="Fly along the view direction, no ground (key 4)">Free</button>
+  </span>
+  <select class="btn" id="cameras" title="Cut to a camera of the file" disabled><option value="">No cameras in the file</option></select>
+  <button class="btn" id="helpBtn" type="button" aria-pressed="false">Help</button>
   <button class="btn" id="phasesBtn" type="button" aria-pressed="false">Load times</button>
   <button class="btn" id="timerBtn" type="button" aria-pressed="false">Frame timer</button>
   <button class="btn" id="gpuBtn" type="button" aria-pressed="false">GPU</button>
@@ -66,6 +82,15 @@ limitations under the License.
 </div>
 <div id="message"></div>
 <div id="warn"></div>
+<div id="help">
+  <h3>Moving through the scene</h3>
+  <p><b>Orbit</b> (key 1): drag to turn round the view, wheel to move in and out.</p>
+  <p><b>Walk</b> (2), <b>Drive</b> (3), <b>Free</b> (4): click the view to capture the mouse, then move it to look; Esc gives the mouse back.</p>
+  <p>W A S D or the arrow keys move (forward, left, back, right). In Free mode E goes up and Q down, and the wheel changes the speed. Hold Shift for ten times faster.</p>
+  <p>Walk is 1.4 m/s with the eye 1.6 m above the ground; Drive is 14 m/s with the eye 1.2 m above it; Free starts at 14 m/s and has no ground. Walk and Drive follow the ground under you and glide over steps.</p>
+  <p>Home (button, Home key or H) returns to the start view. The list of cameras cuts to a camera of the file.</p>
+  <p class="warn">There is no collision with walls yet: you can walk and fly through them.</p>
+</div>
 <div id="phases"></div>
 <div id="timer"></div>
 <div id="gpu"></div>

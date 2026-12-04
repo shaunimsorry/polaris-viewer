@@ -130,7 +130,8 @@ fn clusterVertex(workIndex: u32, vi: u32) -> ClusterVertex {
   if (vi / 3u >= c.tri) { return o; }
   let item = items[w.y];
   let nd = nodes[item.node];
-  if ((nd.flags & NODE_VISIBLE) == 0u || (item.flags & ITEM_VISIBLE) == 0u) { return o; }
+  let seeHidden = (frame.info.w & (1u << 29u)) != 0u; // bit 29: planted break, set only in the ground probe's frame uniform (src/core/cull.js)
+  if (!seeHidden && ((nd.flags & NODE_VISIBLE) == 0u || (item.flags & ITEM_VISIBLE) == 0u)) { return o; }
   let p = prims[c.prim];
   let local = fetchPosition(p, indexAt(p, c.first + vi));
   o.rel = worldOf(nd, local) - frame.eyeHi.xyz - frame.eyeLo.xyz;

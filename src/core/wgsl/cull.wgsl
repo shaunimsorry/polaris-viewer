@@ -49,6 +49,8 @@ const WG: u32 = 64u;
 //   bit 26  every work item goes to bucket 0
 //   bit 27  occlusion: a box that reaches the near plane is projected anyway (occlusion.wgsl)
 //   bit 28  occlusion: the level of the test may leave a texel of the rectangle unread (occlusion.wgsl)
+//   bit 29  the hidden flags are not looked at (the ground probe's cull only; here and in clusterVertex, scene.wgsl)
+//   bit 30  the probe's id target is not written (probe.wgsl)
 fn dispatchWidth() -> u32 { return (frame.info.w >> 3u) & 0xffffu; }
 fn workgroupIndex(wg: vec3u) -> u32 { return wg.x + wg.y * dispatchWidth(); }
 
@@ -118,7 +120,7 @@ fn flag(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
   let w = wgl * WG + li;
   flagBegin(li);
   if (w < frame.info.x) {
-    let p = probe(w, true);
+    let p = probe(w, (frame.info.w & (1u << 29u)) == 0u); // bit 29: planted break
     var f = 0u;
     if (p.inFrustum) { atomicAdd(&wgStat[0], 1u); }
     if (p.bucket != 0u) {

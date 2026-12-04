@@ -56,7 +56,7 @@ const WANTED_LIMITS = [
   'maxStorageBuffersInVertexStage', 'maxTextureDimension2D', 'maxComputeWorkgroupsPerDimension',
 ];
 
-const TEXEL_BYTES = { rgba8unorm: 4, bgra8unorm: 4, rgba8unorm_srgb: 4, 'rgba8unorm-srgb': 4, depth32float: 4, r32uint: 4, r32float: 4, rgba16float: 8, rgba32float: 16 };
+const TEXEL_BYTES = { rgba8unorm: 4, bgra8unorm: 4, rgba8unorm_srgb: 4, 'rgba8unorm-srgb': 4, depth32float: 4, r32uint: 4, r32float: 4, rg32uint: 8, rgba16float: 8, rgba32float: 16 };
 
 /** Texels in all the mip levels of a texture of `w` x `h` (each level half the one before, at least 1 x 1). */
 function mipTexels(w, h, levels) {

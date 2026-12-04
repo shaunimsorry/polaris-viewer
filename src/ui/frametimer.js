@@ -14,8 +14,10 @@
 
 // The frame timer overlay: GPU milliseconds per pass (timestamp queries, when the adapter
 // has them), CPU milliseconds per frame, and clusters in the frustum and drawn (with occlusion: drawn
-// before the depth pyramid and after it, and the GPU time of the pyramid). It reads
-// `frame.stats()` twice a second; it does not make the frame loop run.
+// before the depth pyramid and after it, and the GPU time of the pyramid), and the fly camera: the
+// mode, the speed, the eye height above the ground, and what the ground probe cost (its GPU time and
+// the time from asking to the answer). It reads `frame.stats()` twice a second; it does not make the
+// frame loop run.
 
 import { isBroken } from '../core/testhooks.js';
 
@@ -40,7 +42,16 @@ export function timerRows(s) {
     return `${fmt(ran.reduce((a, b) => a + b, 0), digits)} ms`;
   };
   const c = s.clusters;
+  const fly = s.fly || null;
+  const probe = s.probe || null;
+  const probeAsZero = isBroken('frametimer-probe-missing-as-zero'); // planted break: a probe that did not run counts as 0
+  const probeMs = (v, digits) => (typeof v === 'number' ? `${fmt(v, digits)} ms` : probeAsZero ? `${fmt(0, digits)} ms` : '—');
   return [
+    ['Mode', fly ? fly.mode : '—'],
+    ['Speed', fly && fly.speed > 0 ? `${fmt(fly.speed * (fly.fast ? 10 : 1), 1)} m/s` : '—'],
+    ['Eye above ground', fly && typeof fly.eyeAboveGround === 'number' ? `${fmt(fly.eyeAboveGround, 2)} m` : '—'],
+    ['Probe GPU', probeMs(probe && probe.gpuMs, 3)],
+    ['Probe round trip', probeMs(probe && probe.roundTripMs, 1)],
     ['GPU cull', stage(['cull', 'cull2'])],
     ...(s.occlusion ? [['GPU pyramid', stage(['pyramid0', 'pyramid'], 3)]] : []),
     ['GPU draw', stage(['draw', 'draw2'])],

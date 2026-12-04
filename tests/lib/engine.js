@@ -25,15 +25,16 @@ let shaderPromise = null;
 export const shaders = () => (shaderPromise ||= loadShaders());
 
 /**
- * A frame that draws into a `width` x `height` texture. Call `done()` when finished.
+ * A frame that draws into a `width` x `height` texture. Call `done()` when finished. `extra`: more options
+ * for `createFrame` (a clock, a notice callback).
  * @returns {Promise<{ frame: object, target: object, device: GPUDevice, shaders: object, done: () => void }>}
  */
-export async function makeFrame(ctx, { width = 160, height = 120, msaa = 4, sceneOptions = {}, device = null, occlusion = true } = {}) {
+export async function makeFrame(ctx, { width = 160, height = 120, msaa = 4, sceneOptions = {}, device = null, occlusion = true, extra = {} } = {}) {
   const dev = device || (await ctx.gpu()).device;
   const mem = trackDevice(dev);
   const sh = await shaders();
   const frame = await createFrame({
-    device: dev, shaders: sh, format: 'rgba8unorm', msaa, mem, sceneOptions, occlusion,
+    device: dev, shaders: sh, format: 'rgba8unorm', msaa, mem, sceneOptions, occlusion, ...extra,
     renderers: { flat: createFlatRenderer },
   });
   const target = createTextureTarget(dev, width, height);

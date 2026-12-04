@@ -46,10 +46,12 @@ export class Culler {
   /**
    * @param {GPUDevice} device
    * @param {{ scene: string, cull: string, occlusion?: string, pyramid?: string }} shaders WGSL texts
-   * @param {{ occlusion?: boolean }} [options] occlusion: two-phase culling against a depth pyramid (default true)
+   * @param {{ occlusion?: boolean, role?: string }} [options] occlusion: two-phase culling against a depth pyramid
+   *   (default true); role: 'probe' for the ground probe's culler (only a planted break looks at it)
    */
-  constructor(device, shaders, { occlusion = true } = {}) {
+  constructor(device, shaders, { occlusion = true, role = 'view' } = {}) {
     this.device = device;
+    this.role = role;
     this.shaders = shaders;
     this.occ = occlusion ? new Occlusion(device, shaders) : null;
     this.numWork = 0;
@@ -152,7 +154,7 @@ export class Culler {
   /**
    * The flags word of the frame uniform: bit 0 = reversed within a workgroup, bit 1 = no workgroup
    * guard, bit 2 = a scan that ignores chunks, then the dispatch width from bit 3, and bits 24 to 26
-   * for the occlusion phases, the buckets and the occlusion test (bits 24 to 28; all planted breaks
+   * for the occlusion phases, the buckets and the occlusion test (bits 24 to 30; all planted breaks
  * only; see cull.wgsl).
    */
   nextFlags() {
@@ -167,6 +169,8 @@ export class Culler {
     if (isBroken('cull-buckets-collapsed')) flags |= 1 << 26;
     if (isBroken('occlusion-near-plane-ignored')) flags |= 1 << 27;
     if (isBroken('occlusion-level-too-fine')) flags |= 1 << 28;
+    if (this.role === 'probe' && isBroken('probe-ignores-hidden')) flags |= 1 << 29;
+    if (this.role === 'probe' && isBroken('probe-id-not-written')) flags |= 1 << 30;
     return flags | (this.dispatchWidth << 3);
   }
 
