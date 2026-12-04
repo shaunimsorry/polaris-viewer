@@ -45,9 +45,10 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
  * @param {{ gate?: Promise<void>, left?: number, events?: boolean, readyAfter?: number, cullOptions?: () => object }} [opts] gate: `init` waits for
  *   it; left: the passes of `progress()` before it says 1 (one per frame, counted in `finish`); events: also listen to every event of the
  *   context; readyAfter: `ready()` says false this many times, then true (`log.polls[name]` counts the calls), and `render` throws before the first true;
- *   cullOptions: the renderer's options for the view's Culler
+ *   cullOptions: the renderer's options for the view's Culler; atInitEnd: called, synchronously, as the last thing `init` does (the frame sees
+ *   the init end one microtask later); failInit: `init` throws, after it has registered its listeners
  */
-function testRenderer(name, log, { gate = null, left = 0, events = true, readyAfter = 0, cullOptions = null } = {}) {
+function testRenderer(name, log, { gate = null, left = 0, events = true, readyAfter = 0, cullOptions = null, atInitEnd = null, failInit = false } = {}) {
   const note = (what, extra = {}) => log.push({ name, what, ...extra });
   return () => {
     const inner = createFlatRenderer();
@@ -65,6 +66,8 @@ function testRenderer(name, log, { gate = null, left = 0, events = true, readyAf
         await inner.init(ctx);
         inited = true;
         if (events) for (const ev of ['load', 'swap', 'discard', 'reset', 'resize', 'look', 'sun', 'visibility', 'selection', 'mode', 'preparing']) ctx.on(ev, (payload) => note(`event ${ev}`, { payload }));
+        if (failInit) throw new Error(`${name}: init failed (a test)`);
+        if (atInitEnd) atInitEnd();
       },
       ready() {
         polls++;
@@ -844,6 +847,210 @@ export const tests = [
         ctx.assert(swaps[0].payload.scene === built && log.indexOf(swaps[0]) > log.indexOf(loads('late')[0]), 'of that scene, after the load');
         ctx.eq(loads('late').length, 1, 'the load was not sent twice');
       } finally { release(); env.done(); }
+    },
+  },
+  {
+    name: 'modes: a renderer whose init ends during the load of a new file hears the load before the swap, and a third file opened meanwhile still reaches it',
+    break: 'inplace-swap-skips-late-load',
+    rule: async (ctx) => {
+      const log = [];
+      let releaseInit = null;
+      let releaseHandler = null;
+      let releaseHold = null;
+      const gate = new Promise((resolve) => { releaseInit = resolve; });
+      const handlerGate = new Promise((resolve) => { releaseHandler = resolve; });
+      const hold = new Promise((resolve) => { releaseHold = resolve; });
+      const env = await makeFrame(ctx, { ...SMALL, renderers: { flat: testRenderer('flat', log), late: testRenderer('late', log, { gate }) } });
+      try {
+        const f = env.frame;
+        await openBytes(f, smallScene());
+        const warm = f.warmModes(); // "late" begins to be made and waits for the gate
+        // its 'load' handler takes a while (J7a: the texture decode), as the handler of a real renderer does
+        log.ctx.late.on('load', async () => { log.push({ name: 'late', what: 'slow load start' }); await handlerGate; log.push({ name: 'late', what: 'slow load done' }); });
+        // another handler keeps the announcement of the second file open, so that "late" is made in the middle of it
+        f.on('load', async () => { log.push({ name: 'frame', what: 'load held' }); await hold; });
+        const second = await parse(wallScene());
+        const p2 = f.load(second.model, second.bin);
+        for (let i = 0; i < 400 && count(log, 'frame', 'load held') === 0; i++) await wait(5);
+        ctx.eq(count(log, 'frame', 'load held'), 1, 'the second file is built and is being announced');
+        releaseInit();
+        for (let i = 0; i < 400 && count(log, 'late', 'slow load start') === 0; i++) await wait(5);
+        ctx.eq(count(log, 'late', 'slow load start'), 1, 'the renderer, made in the middle of it, was sent the load');
+        releaseHold();
+        await wait(80);
+        ctx.eq(count(log, 'late', 'event swap'), 0, 'the swap waits for the load handler of the renderer made meanwhile');
+        const third = await parse(smallScene());
+        const p3 = f.load(third.model, third.bin); // a third file, while that handler is still running
+        await wait(30);
+        releaseHandler();
+        const all = await within(Promise.all([p2, p3, warm]).then((r) => r), 5000);
+        ctx.assert(all !== 'hung', 'both loads and the warm-up ended');
+        const loads = log.filter((e) => e.name === 'late' && e.what === 'event load');
+        const swaps = log.filter((e) => e.name === 'late' && e.what === 'event swap');
+        ctx.eq(loads.length, 2, 'the renderer heard the load of the second file and of the third');
+        ctx.eq(loads[0].payload.inPlace, true, 'a new file is built in place');
+        ctx.assert(loads[1].payload.info === all[1], 'the second load it heard is the third file\'s');
+        ctx.eq(swaps.length, 2, 'and both swaps');
+        const done = log.findIndex((e) => e.name === 'late' && e.what === 'slow load done');
+        ctx.assert(done >= 0 && done < log.indexOf(swaps[0]), 'its handler for the second file was done before that swap');
+        ctx.eq(f.viewModes().find((m) => m.name === 'late').state, 'ready', 'and the mode is usable');
+      } finally { releaseInit(); releaseHold(); releaseHandler(); env.done(); }
+    },
+  },
+  {
+    name: 'modes: a load handler of a renderer made meanwhile that rejects fails that load only: the swap does not happen, the mode is not failed, and the next file opens',
+    break: 'inplace-swap-skips-late-load',
+    rule: async (ctx) => {
+      const log = [];
+      let releaseInit = null;
+      let releaseHandler = null;
+      let releaseHold = null;
+      const gate = new Promise((resolve) => { releaseInit = resolve; });
+      const handlerGate = new Promise((resolve) => { releaseHandler = resolve; });
+      const hold = new Promise((resolve) => { releaseHold = resolve; });
+      const env = await makeFrame(ctx, { ...SMALL, renderers: { flat: testRenderer('flat', log), late: testRenderer('late', log, { gate }) } });
+      try {
+        const f = env.frame;
+        await openBytes(f, smallScene());
+        const warm = f.warmModes();
+        let first = true;
+        log.ctx.late.on('load', async () => {
+          log.push({ name: 'late', what: 'slow load start' });
+          await handlerGate;
+          if (first) { first = false; throw new Error('the late handler failed'); }
+        });
+        f.on('load', async () => { log.push({ name: 'frame', what: 'load held' }); await hold; });
+        const second = await parse(wallScene());
+        const outcome = f.load(second.model, second.bin).then(() => null, (e) => e);
+        for (let i = 0; i < 400 && count(log, 'frame', 'load held') === 0; i++) await wait(5);
+        releaseInit();
+        for (let i = 0; i < 400 && count(log, 'late', 'slow load start') === 0; i++) await wait(5);
+        releaseHold();
+        releaseHandler();
+        const err = await within(outcome, 5000);
+        ctx.assert(err instanceof Error && /the late handler failed/.test(err.message), 'the load failed with the error of the handler');
+        ctx.assert(await within(warm.then(() => 'done'), 5000) === 'done', 'the warm-up of the renderer did not fail');
+        ctx.eq(count(log, 'late', 'event swap'), 0, 'the file that failed was not swapped in');
+        ctx.eq(f.scene.numWork, 0, 'the picture is empty, as after any load that fails');
+        ctx.assert(f.viewModes().find((m) => m.name === 'late').state !== 'failed', 'the mode is not failed');
+        await openBytes(f, smallScene());
+        ctx.eq(count(log, 'late', 'event swap'), 1, 'the next file opens and the renderer hears its swap');
+        ctx.eq(count(log, 'late', 'event load'), 2, 'and its load');
+        await show(ctx, env, 'late');
+      } finally { releaseInit(); releaseHold(); releaseHandler(); env.done(); }
+    },
+  },
+  {
+    name: 'modes: a renderer whose init ends in the same microtask checkpoint as the Culler a staged reload waits for is sent the load of that scene',
+    break: 'init-flag-one-microtask-late',
+    rule: async (ctx) => {
+      const log = [];
+      let releaseInit = null;
+      let releaseCuller = null;
+      const gate = new Promise((resolve) => { releaseInit = resolve; });
+      const cullerGate = new Promise((resolve) => { releaseCuller = resolve; });
+      // The last thing "late" does in its init is let the Culler go. Both are then seen by the frame in the same checkpoint: the staged
+      // reload goes on (its wait for the Culler ends) at the very moment the init ends. (`await Promise.all` of the gate takes two
+      // microtasks, the end of the init one, and the frame's old `await this._lateLoad(e)` one more: so the old code announced first.)
+      const env = await makeFrame(ctx, { ...SMALL, renderers: { flat: testRenderer('flat', log), late: testRenderer('late', log, { gate, atInitEnd: () => releaseCuller() }) } });
+      try {
+        const f = env.frame;
+        await openBytes(f, smallScene());
+        const made = log.ctx.flat.makeCuller({ role: 'picker' });
+        await made.ready;
+        const real = [];
+        const add = made._add.bind(made);
+        made._add = (scene, numWork) => { // the Culler made for the staged scene: set up for real, but the frame is told it is ready when the test says
+          const entry = add(scene, numWork);
+          real.push(entry.ready);
+          entry.ready = cullerGate;
+          return entry;
+        };
+        const warm = f.warmModes(); // "late" waits for the gate
+        const next = await parse(wallScene());
+        const p = f.stageReload(next.model, next.bin);
+        for (let i = 0; i < 400 && real.length === 0; i++) await wait(5);
+        ctx.eq(real.length, 1, 'the staged scene waits for the Culler made for it');
+        await Promise.all(real);
+        const loads = () => log.filter((e) => e.name === 'late' && e.what === 'event load');
+        ctx.eq(loads().length, 0, 'the renderer that is not made yet has heard nothing');
+        releaseInit();
+        const staged = await within(p, 5000);
+        ctx.assert(staged !== 'hung', 'the reload was staged');
+        await within(warm, 5000);
+        ctx.eq(loads().length, 1, 'the renderer was sent the load of the staged scene');
+        ctx.assert(loads()[0].payload.info === staged.info && loads()[0].payload.scene !== f.scene, 'of the scene that is staged');
+        await staged.commit();
+        const swaps = log.filter((e) => e.name === 'late' && e.what === 'event swap');
+        ctx.eq(swaps.length, 1, 'and then the swap');
+        ctx.assert(log.indexOf(loads()[0]) < log.indexOf(swaps[0]) && swaps[0].payload.scene === f.scene, 'after the load, of that scene');
+        ctx.eq(loads().length, 1, 'the load was not sent twice');
+      } finally { releaseInit(); releaseCuller(); env.done(); }
+    },
+  },
+  {
+    name: 'modes: discarding a reload that had to load in place keeps the picture: the scene that is there is adopted, the renderers hear the swap',
+    break: 'fallback-discard-blank',
+    rule: async (ctx) => {
+      const log = [];
+      const env = await makeFrame(ctx, { ...SMALL, renderers: { flat: testRenderer('flat', log) } });
+      const device = env.device;
+      const make = device.createBuffer;
+      const VIEW = { target: [0, 0.5, 0], distance: 12, azimuth: 0.5, elevation: 0.4 };
+      const picture = async () => {
+        env.frame.camera.setView(VIEW);
+        for (let i = 0; i < 4; i++) env.frame.renderFrame();
+        return readPixels(device, env.target.texture, SMALL.width, SMALL.height);
+      };
+      try {
+        const f = env.frame;
+        await openBytes(f, wallScene());
+        await f.whenIdle();
+        const mem = f.mem;
+        const budget = mem.bytes + 65536;
+        device.createBuffer = (desc) => { // GPU memory for one scene only: the reload falls back to loading in place
+          if (mem.bytes + desc.size > budget) throw new RangeError('out of memory (the budget of this test)');
+          return make.call(device, desc);
+        };
+        const file = await parse(smallScene());
+        const staged = await f.stageReload(file.model, file.bin);
+        device.createBuffer = make;
+        ctx.eq(staged.fellBack, true, 'the new version did not fit beside the old one');
+        const swapsBefore = count(log, 'flat', 'event swap');
+        staged.discard(); // the file changed again before the swap: this version is not wanted, but it is what is loaded
+        ctx.assert(f.scene.numWork > 0, 'the scene that is loaded is the one shown');
+        ctx.eq(count(log, 'flat', 'event swap') - swapsBefore, 1, 'the renderers heard a swap');
+        const swap = log.filter((e) => e.what === 'event swap').pop();
+        ctx.assert(swap.payload.reload === true && swap.payload.scene === f.scene, 'a reload, of the scene shown');
+        const after = await picture();
+        let shown = 0; // pixels that are not the colour of the corner: the empty target is one colour
+        for (let i = 4; i < after.length; i += 4) if (after[i] !== after[0] || after[i + 1] !== after[1] || after[i + 2] !== after[2]) shown++;
+        ctx.assert(shown > 50, `the picture shows the scene, not the empty target (${shown} pixels differ from the corner)`);
+        await f.load(file.model, file.bin); // the same file opened afresh
+        const fresh = await picture();
+        ctx.eq(diffPictures(after, fresh, 0).pixels, 0, 'and it is the picture of that file');
+      } finally { device.createBuffer = make; env.done(); }
+    },
+  },
+  {
+    name: 'modes: a renderer whose init throws after it listened loses its listeners: it hears no reset, load or swap afterwards',
+    break: 'failed-renderer-keeps-listeners',
+    rule: async (ctx) => {
+      const log = [];
+      const env = await makeFrame(ctx, { ...SMALL, renderers: { flat: testRenderer('flat', log), bad: testRenderer('bad', log, { failInit: true }) } });
+      try {
+        const f = env.frame;
+        await f.warmModes(); // "bad" listens to everything, then throws
+        ctx.eq(f.viewModes().find((m) => m.name === 'bad').state, 'failed', 'the mode is failed');
+        ctx.eq(f._listeners.filter((l) => l.owner === 'bad').length, 0, 'it has no listeners left');
+        await openBytes(f, smallScene());
+        const next = await parse(wallScene());
+        await f.reload(next.model, next.bin);
+        ctx.eq(await f.setViewMode('bad'), false, 'a switch to it resolves false');
+        const heard = log.filter((e) => e.name === 'bad' && e.what.startsWith('event '));
+        ctx.eq(heard.map((e) => e.what).join(), '', 'it heard nothing of the loads, the swaps and the switch');
+        ctx.assert(count(log, 'flat', 'event swap') === 2, 'while the renderer that works heard both swaps');
+      } finally { env.done(); }
     },
   },
   {

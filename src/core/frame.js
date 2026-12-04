@@ -245,11 +245,11 @@ export class Frame {
     this.mem = opts.mem || null;
     this.factories = opts.renderers;
     this.autoWarm = opts.warmModes !== false;
-    this._entries = new Map(); // renderer name -> { name, factory, renderer, ctx, initPromise, inited, sized, failed }
+    this._entries = new Map(); // renderer name -> { name, factory, renderer, ctx, initPromise, initEnded, inited, sized, failed }
     this._listeners = []; // { ev, fn, owner }: owner is a renderer's name for `ctx.on`, null for `frame.on`
     this._passes = []; // core passes after the renderer (`addPass`)
     this._made = new Set(); // the Cullers made through `makeCuller`
-    this._staged = new Map(); // scene -> { payload, told, emitted }: scenes built and not yet swapped in or dropped, with the 'load' they were announced by
+    this._staged = new Map(); // scene -> { payload, told, emitted, failure }: scenes built and not yet swapped in or dropped, with the 'load' they were announced by
     this._lateLoads = new Set(); // promises of the 'load' a renderer that was made while a scene was staged is given
     this.resizeSettleMs = opts.resizeSettleMs ?? 200; // how long the size must stay as it is before the renderers that are not shown make targets for it
     this._staleTimer = null;
@@ -335,7 +335,7 @@ export class Frame {
       invalidate: () => this.invalidate(),
       scene: () => this.scene,
     });
-    for (const [name, factory] of Object.entries(this.factories)) this._entries.set(name, { name, factory, renderer: null, ctx: null, initPromise: null, inited: false, sized: null, failed: null });
+    for (const [name, factory] of Object.entries(this.factories)) this._entries.set(name, { name, factory, renderer: null, ctx: null, initPromise: null, initEnded: false, inited: false, sized: null, failed: null });
     const first = this._entries.get(this.rendererName);
     await Promise.all([
       this.scene.init(),
@@ -446,24 +446,47 @@ export class Frame {
         for (const [name, noop] of Object.entries(NO_OPS)) if (typeof e.renderer[name] !== 'function') e.renderer[name] = noop; // what a renderer has no use for
         e.ctx = this._contextFor(e);
         await e.renderer.init(e.ctx);
+        if (this.disposed) { e.renderer.dispose(); e.inited = false; e.failed = new Error('the frame was disposed'); return; }
+        // `initEnded` is set now, before any await: a scene announced from here on includes this renderer (`_sceneBuilt` filters on it), and one that was
+        // announced earlier is sent to it below. (`inited` follows once its handlers of that 'load' are done: a switch to it waits for that.)
+        const flagLate = isBroken('init-flag-one-microtask-late'); // planted break: the flag is set one microtask after the init ended, as `await this._lateLoad(e)` made it
+        if (!flagLate) e.initEnded = true;
         // a scene staged while this renderer was being made was announced to the renderers that existed then: this one hears it now
-        if (!this.disposed && this._staged.size && !isBroken('late-renderer-misses-load')) await this._lateLoad(e); // planted break: it never hears of the staged scene
+        const late = this._staged.size && !isBroken('late-renderer-misses-load') ? this._lateLoad(e) : null; // planted break: it never hears of the staged scene
+        if (late || flagLate) await late; // (`await null` is the microtask the planted break waits for; the fix does not)
+        if (flagLate) e.initEnded = true;
         if (this.disposed) { e.renderer.dispose(); e.inited = false; e.failed = new Error('the frame was disposed'); return; }
         e.inited = true;
         e.renderer.setToggles(this.toggles);
-      })().catch((err) => { e.failed = err; throw err; });
+      })().catch((err) => {
+        e.failed = err;
+        if (!isBroken('failed-renderer-keeps-listeners')) this._dropListeners(e.name); // planted break: what a renderer that could not be made registered stays, and is told of every swap
+        throw err;
+      });
     }
     return e.initPromise;
   }
 
-  /** Send the 'load' of every staged scene that was announced to the renderers made so far to `e`, whose init has just ended, and wait for its handlers. */
+  /** Stop telling the listeners that `owner` (a renderer's name) registered. */
+  _dropListeners(owner) {
+    for (let i = this._listeners.length - 1; i >= 0; i--) if (this._listeners[i].owner === owner) this._listeners.splice(i, 1);
+  }
+
+  /**
+   * Send the 'load' of every staged scene that was announced to the renderers made so far to `e`, whose init has just ended, and wait for its handlers.
+   * The promise it returns never rejects: a handler that fails is kept on the staged scene (`failure`) and fails the load or the swap of that scene
+   * (`_awaitLateLoads`), not the renderer.
+   * @returns {Promise<void> | null} null when there was nothing to send
+   */
   _lateLoad(e) {
     const owned = this._listeners.filter((l) => l.ev === 'load' && l.owner === e.name);
     const sent = [];
     for (const staged of this._staged.values()) {
       if (!staged.emitted || staged.told.has(e.name)) continue; // not announced yet: the announcement will include this renderer
       staged.told.add(e.name);
-      sent.push(Promise.all(owned.map((l) => l.fn(staged.payload))));
+      sent.push((async () => {
+        try { await Promise.all(owned.map((l) => l.fn(staged.payload))); } catch (err) { if (!staged.failure) staged.failure = err; }
+      })());
     }
     if (!sent.length) return null;
     const all = Promise.all(sent);
@@ -471,6 +494,23 @@ export class Frame {
     const done = () => this._lateLoads.delete(all);
     all.then(done, done);
     return all;
+  }
+
+  /**
+   * Before `scene` is swapped in: wait for the 'load' handlers of the renderers that were made while it was staged (more can start meanwhile).
+   * A handler that failed fails the scene: this throws its error (or the promise it returns rejects with it).
+   * @returns {Promise<void> | null} null when nothing is to be waited for: the caller then goes on in the same microtask (a swap must not wait for nothing)
+   */
+  _awaitLateLoads(scene) {
+    const check = () => {
+      const staged = this._staged.get(scene);
+      if (staged && staged.failure) throw staged.failure;
+    };
+    if (!this._lateLoads.size) { check(); return null; }
+    return (async () => {
+      while (this._lateLoads.size) await Promise.allSettled([...this._lateLoads]);
+      check();
+    })();
   }
 
   /** Give the renderer the size of the target (its own targets are made now, not at a switch). */
@@ -731,7 +771,7 @@ export class Frame {
    */
   async _sceneBuilt(scene, info, model, bin, { inPlace }) {
     const payload = { scene, info, model, bin, inPlace };
-    const staged = { payload, told: new Set(), emitted: false };
+    const staged = { payload, told: new Set(), emitted: false, failure: null };
     this._staged.set(scene, staged);
     if (!inPlace) {
       // the new scene's work count (planted break: the Cullers are sized for the scene shown, as if nothing had loaded)
@@ -747,7 +787,7 @@ export class Frame {
       await Promise.all(todo.map((entry) => entry.ready));
     }
     // the renderers whose init has ended hear it now; the others when it ends (`_lateLoad`)
-    const heard = this._heard('load').filter((l) => l.owner === null || (this._entries.get(l.owner) && this._entries.get(l.owner).inited));
+    const heard = this._heard('load').filter((l) => l.owner === null || (this._entries.get(l.owner) && this._entries.get(l.owner).initEnded));
     staged.emitted = true;
     for (const l of heard) if (l.owner !== null) staged.told.add(l.owner);
     await Promise.all(heard.map((l) => l.fn(payload)));
@@ -943,7 +983,15 @@ export class Frame {
       phases,
       fellBack: true,
       stagedBytes: mem ? mem.bytes - bytesBefore : null,
-      discard: () => { once(); this._staged.delete(scene); this.invalidate(); if (mem) mem.peak = Math.max(peakBefore, mem.peak); release(); },
+      discard: () => {
+        once();
+        // what is loaded stays and is shown: the scene already there is adopted, so that the cull's buffers, the Cullers made and the renderers are
+        // as for the work that is there (`_clearScene` made them for none). Planted break: only the staging ends, and the picture stays blank.
+        if (isBroken('fallback-discard-blank')) this._staged.delete(scene); else this._adoptScene(scene, info, phases, { keepCamera: true });
+        this.invalidate();
+        if (mem) mem.peak = Math.max(peakBefore, mem.peak);
+        release();
+      },
       commit: () => { once(); return this._commit(scene, scene, info, phases, { mem, peakBefore, bytesBefore, release, hadFile }); },
     };
   }
@@ -980,7 +1028,11 @@ export class Frame {
   async _commit(old, next, info, phases, { mem, peakBefore, bytesBefore, release, hadFile }) {
     try {
       // a renderer that was made while the scene was staged is still taking its 'load': the swap comes after it
-      if (this._lateLoads.size) await Promise.allSettled([...this._lateLoads]);
+      try { const late = this._awaitLateLoads(next); if (late) await late; } catch (err) { // one of those handlers failed: the new scene is not used
+        if (old !== next) { this._sceneDiscarded(next); next.disposeStorage(); } else { this._clearScene(); this.invalidate(); err.pictureLost = true; }
+        if (mem) mem.peak = Math.max(peakBefore, mem.peak);
+        throw err;
+      }
       this._adoptScene(next, info, phases, { keepCamera: hadFile });
       const t0 = performance.now();
       if (this.target) {
@@ -1038,6 +1090,8 @@ export class Frame {
     try {
       info = await this.scene.load(model, bin, { onPhase: (n, ms) => { phases[n] = ms; if (onPhase) onPhase(n, ms); } });
       await this._sceneBuilt(this.scene, info, model, bin, { inPlace: true });
+      // a renderer whose init ended during the load is taking its 'load' still: the swap comes after it (planted break: it does not wait)
+      if (!isBroken('inplace-swap-skips-late-load')) { const late = this._awaitLateLoads(this.scene); if (late) await late; }
       this._adoptScene(this.scene, info, phases, { keepCamera: false });
       await dev.queue.onSubmittedWorkDone();
     } catch (e) {
@@ -1402,6 +1456,7 @@ export class Frame {
       if (this.now() - t0 > timeoutMs) throw new Error(`settled: the picture was not final after ${timeoutMs} ms (mode ${this._pending ? `${this._pending.name} not shown` : this.rendererName}, progress ${this._progress()})`);
     };
     const gone = () => this.disposed || this.deviceLost || !this.target;
+    // (`renderFrame()` here is outside the in-flight cap and leaves the dirty flag set, so a loop that runs meanwhile may draw one more frame: harmless)
     const incomplete = () => !isBroken('settled-ignores-progress') && this._progress() < 1; // planted break: the first picture is taken as final
     for (;;) {
       // the mode asked for: its renderer is made and sized, says it is ready, and a frame shows it
