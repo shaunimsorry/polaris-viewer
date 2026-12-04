@@ -68,6 +68,7 @@ function makeWireRenderer(overFlat) {
     if (isBroken('wire-bary-corner-swapped')) edges = patch(edges, 'f32(k == 2u)', 'f32(k == 1u)'); // planted break: two corners get the same coordinate
     if (isBroken('wire-width-not-fwidth')) edges = patch(edges, 'bary / max(g, vec3f(1e-9))', 'bary * 60.0'); // planted break: the width is in triangle units, not pixels
     if (isBroken('wire-width-twice')) edges = patch(edges, 'clamp(0.5 * widthPx + 0.5 - nearest', 'clamp(widthPx + 0.5 - nearest'); // planted break: a line is twice as wide (the half-width of a strip taken as the width)
+    if (isBroken('wire-no-fade')) edges = patch(edges, 'return line * fade;', 'return line;'); // planted break: a triangle smaller than the line is all ink (no fade by the size on the screen)
     if (isBroken('wire-ink-not-contrast')) edges = patch(edges, 'select(0.04, 0.95, luma <= 0.4)', 'select(0.95, 0.04, luma <= 0.4)'); // planted break: light ink on a light fill, dark ink on a dark one
     if (isBroken('wire-fill-not-flat')) own = patch(own, 'fill = shadeFlat(i.rel, i.colour);', 'fill = i.colour;'); // planted break: the fill is the unlit base colour
     const code = composeShader(c.shaders.scene, SECTIONS, { pages: c.pages, extra: `${edges}\n${own}` });

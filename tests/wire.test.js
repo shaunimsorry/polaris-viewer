@@ -425,4 +425,35 @@ export const tests = [
       }
     },
   },
+  {
+    name: 'wire: a field of triangles a third of a pixel across draws mostly the fill, not solid ink (a far road), in both variants',
+    break: 'wire-no-fade',
+    rule: async (ctx) => {
+      const w = new GlbWriter();
+      // 300 x 300 cells over 4 m, seen at 25 px per metre from above: a cell is a third of a pixel, so every triangle is far smaller than the 1.5 px line
+      const field = addMesh(w, gridData(300, 4), { material: material(w, [0.5, 0.6, 0.5]) });
+      w.scene([w.node({ name: 'far road', mesh: field })]);
+      const env = await makeEnv(ctx);
+      try {
+        await openBytes(env.frame, w.build());
+        const pixelsPerMetre = 25;
+        env.frame.camera.setView({ target: [0, 0, 0], distance: (SIZE / 2 / pixelsPerMetre) / Math.tan(env.frame.camera.fovY / 2), azimuth: 0, elevation: 1.4 });
+        const flat = await picture(ctx, env, 'flat');
+        const [x0, x1] = [SIZE / 2 - 20, SIZE / 2 + 20]; // the middle of the field: 40 x 40 pixels, well inside its 100 x 98
+        const region = [];
+        for (let y = x0; y < x1; y++) for (let x = x0; x < x1; x++) region.push([x, y]);
+        const bg = [flat[0], flat[1], flat[2]];
+        ctx.eq(region.filter(([x, y]) => green(flat, x, y) === bg[1]).length, 0, 'the field covers the whole of the region measured (Flat)');
+        // measured: without the fade every pixel of the region is inked (fraction 1.00, mean ink 1.00); with it the mean ink is about 0.1 and none is above 0.5
+        for (const [mode, ref] of [['wire', bg], ['wireflat', flat]]) {
+          const pic = await picture(ctx, env, mode);
+          const inks = region.map(([x, y]) => inkAt(pic, ref, x, y));
+          const solid = inks.filter((v) => v > 0.5).length / inks.length;
+          const mean = inks.reduce((a, b) => a + b, 0) / inks.length;
+          ctx.assert(solid < 0.02, `${mode}: ${(100 * solid).toFixed(1)} % of the pixels of a field of sub-pixel triangles are more than half ink; the bound is 2 % (mean ink ${mean.toFixed(2)})`);
+          ctx.assert(mean < 0.2, `${mode}: the mean ink of a field of sub-pixel triangles is ${mean.toFixed(2)}; the bound is 0.2 (it is the fill that shows)`);
+        }
+      } finally { env.done(); }
+    },
+  },
 ];

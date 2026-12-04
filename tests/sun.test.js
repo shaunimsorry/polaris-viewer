@@ -534,7 +534,8 @@ ${copies}
         h.el.querySelector('button[data-preset="night"]').click();
         drain(sched, clock);
         ctx.eq(env.frame.frames - b2, 2, 'frames drawn for a slider and a preset');
-        ctx.eq(env.frame.look.ev100, 3, 'the Night preset is EV 3');
+        ctx.eq(env.frame.look.ev100, 0, 'the Night preset is EV 0');
+        ctx.eq(env.frame.look.sunLux, 0, 'the Night preset has no sun');
         ctx.assert(sched.pending === null, 'idle at the end');
         // the drag wrote the vector of the angles the sliders had
         const dragged = [Math.cos(25 * deg) * Math.sin(220 * deg), Math.sin(25 * deg), -Math.cos(25 * deg) * Math.cos(220 * deg)];
@@ -566,16 +567,18 @@ ${copies}
         ctx.eq(control(h.el, 'ev100').step, '1', 'the exposure slider moves in third stops: one third is one step');
         ctx.eq(control(h.el, 'ev100').max, '54', 'EV 18 is 54 third stops');
         const pressed = () => [...h.el.querySelectorAll('button[data-preset]')].filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.dataset.preset).join();
-        ctx.eq(pressed(), 'sun', 'EV 15 is the Sun preset');
+        ctx.eq(pressed(), 'sun', 'the default look is the Sun preset');
         // the look changes elsewhere (a start sun, a script): the controls follow, and write nothing
         const writes = f.writes;
         f.setLook({ ev100: 8, sunLux: 50000, sunDirection: [1, 0, 0] });
         const seen = f.writes - writes;
         ctx.eq(control(h.el, 'ev100').value, '24', 'EV 8 is 24 third stops');
-        ctx.eq(pressed(), 'indoor', 'EV 8 is the Indoor preset');
+        ctx.eq(pressed(), '', 'EV 8 with the sun and sky of Sun is no preset');
         ctx.eq(control(h.el, 'azimuth').getAttribute('aria-valuetext'), '90°', 'the sun at +X is azimuth 90');
         ctx.eq(control(h.el, 'elevation').getAttribute('aria-valuetext'), '0°', 'elevation 0');
         ctx.eq(f.writes - writes, seen, 'following the look writes nothing');
+        f.setLook({ ev100: 8, sunLux: 0, skyLux: 500, skyColour: [0.95, 0.9, 0.8] });
+        ctx.eq(pressed(), 'indoor', 'the Indoor values together are the Indoor preset');
         // straight up keeps the azimuth that was shown
         f.setLook({ sunDirection: [0, 1, 0] });
         ctx.eq(control(h.el, 'elevation').getAttribute('aria-valuetext'), '90°', 'straight up is elevation 90');

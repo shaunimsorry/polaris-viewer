@@ -21,6 +21,7 @@ import { makeFrame, openBytes, readPixels, pixel } from './lib/engine.js';
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh } from './lib/synth.js';
 import { DEFAULT_LOOK } from '../src/core/camera.js';
+import { LIGHTING_PRESETS, packLook } from '../src/core/look.js';
 import { mountLookPanel } from '../src/ui/lookpanel.js';
 import { createHooks, createPanelContext } from '../src/ui/panelcontext.js';
 
@@ -68,6 +69,80 @@ function plateColour(base, look) {
 function skyColourPixel(look) {
   const exposure = 1 / (1.2 * 2 ** look.ev100);
   return look.skyColour.map((c) => srgb8((c * look.skyLux / Math.PI) * exposure));
+}
+
+// ----------------------------------------------------------------------------------------------- helpers of the lighting preset tests
+
+/** The linear value (0 to 1) of an 8-bit sRGB level. */
+const linear8 = (c8) => { const c = c8 / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+/** The luminance of an 8-bit sRGB pixel (Rec. 709 weights on the linear values). */
+const luminance8 = ([r, g, b]) => 0.2126 * linear8(r) + 0.7152 * linear8(g) + 0.0722 * linear8(b);
+
+/**
+ * A scene of two white cards (albedo 1) 4 m on a side: one lying flat and facing up, one facing the default sun, and a way to draw
+ * each from its lit side. Returns the frame environment and `draw(card)`, the centre pixel of the picture of 'up' or 'toSun'.
+ */
+async function whiteCards(ctx) {
+  const W = 64;
+  const H = 48;
+  const w = new GlbWriter();
+  const up = addMesh(w, {
+    positions: new Float32Array([-2, 0, -2, -2, 0, 2, 2, 0, 2, 2, 0, -2]), indices: new Uint16Array([0, 1, 2, 0, 2, 3]), min: [-2, 0, -2], max: [2, 0, 2],
+  }, { material: solid(w, [1, 1, 1]) });
+  // the card that faces the sun: spanned by two unit vectors square to the sun's direction
+  const len = Math.hypot(...DEFAULT_LOOK.sunDirection);
+  const n = DEFAULT_LOOK.sunDirection.map((c) => c / len);
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = (a) => { const l = Math.hypot(...a); return a.map((c) => c / l); };
+  const u = norm(cross(n, [0, 1, 0]));
+  const v = cross(n, u);
+  const corner = (a, b) => [0, 1, 2].map((i) => 2 * a * u[i] + 2 * b * v[i]);
+  const toSun = addMesh(w, {
+    positions: new Float32Array([...corner(-1, -1), ...corner(1, -1), ...corner(1, 1), ...corner(-1, 1)]), indices: new Uint16Array([0, 1, 2, 0, 2, 3]), min: [-2, -2, -2], max: [2, 2, 2],
+  }, { material: solid(w, [1, 1, 1]) });
+  w.scene([w.node({ mesh: up }), w.node({ mesh: toSun, translation: [20, 0, 0] })]);
+  const env = await makeFrame(ctx, { width: W, height: H });
+  await openBytes(env.frame, w.build());
+  const views = {
+    up: { target: [0, 0, 0], distance: 12, azimuth: 0.3, elevation: 1.2 },
+    toSun: { target: [20, 0, 0], distance: 12, azimuth: Math.atan2(n[0], n[2]), elevation: Math.asin(n[1]) }, // the eye is on the sun's side
+  };
+  const draw = async (card) => {
+    env.frame.camera.setView(views[card]);
+    env.frame.renderFrame();
+    const pic = await readPixels(env.device, env.target.texture, W, H);
+    return pixel(pic, W, W / 2, H / 2);
+  };
+  return { env, draw };
+}
+
+/** A frame with a look and nothing else (the panel needs no more). */
+function lookFrame() {
+  const listeners = [];
+  const f = {
+    look: { ...DEFAULT_LOOK },
+    toggles: {},
+    viewMode: 'flat',
+    on(ev, fn) { const e = { ev, fn }; listeners.push(e); return () => { listeners.splice(listeners.indexOf(e), 1); }; },
+    setLook(patch) { f.look = { ...f.look, ...patch }; for (const e of [...listeners]) if (e.ev === 'look') e.fn({ look: f.look }); return f.look; },
+    setToggles() { return f.toggles; },
+    invalidate() {},
+  };
+  return f;
+}
+
+/** The Look panel mounted on a frame: `click(id)` presses a lighting preset, `slider(name, value)` moves a slider, `pressed()` lists the pressed presets. */
+function mountPresets(frame) {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const hooks = createHooks(frame);
+  const panel = mountLookPanel(host, createPanelContext({ frame, keys: null, input: null, modeBar: null, panels: {}, hooks }));
+  return {
+    click: (id) => host.querySelector(`button[data-preset="${id}"]`).click(),
+    pressed: () => [...host.querySelectorAll('button[data-preset]')].filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.dataset.preset),
+    slider: (name, value) => { const input = host.querySelector(`input[data-look="${name}"]`); input.value = String(value); input.dispatchEvent(new Event('input', { bubbles: true })); },
+    dispose() { panel.dispose(); hooks.dispose(); host.remove(); },
+  };
 }
 
 export const tests = [
@@ -205,6 +280,109 @@ export const tests = [
         slider.dispatchEvent(new Event('input', { bubbles: true }));
         ctx.assert(Math.abs(env.frame.look.ev100 - 46 / 3) < 1e-12, `one third stop up from EV 15 is ${env.frame.look.ev100}`);
       } finally { panel.dispose(); hooks.dispose(); host.remove(); env.done(); }
+    },
+  },
+  {
+    name: 'look: under every lighting preset a white card never clips and is within one stop of its brightness under Sun, whichever way it faces',
+    break: 'preset-changes-only-ev',
+    rule: async (ctx) => {
+      const { env, draw } = await whiteCards(ctx);
+      const ui = mountPresets(env.frame);
+      try {
+        ctx.eq(LIGHTING_PRESETS.map((p) => p.id).join(), 'sun,overcast,indoor,night', 'the presets are Sun, Overcast, Indoor and Night');
+        ui.click('sun');
+        const sun = luminance8(await draw('up'));
+        ctx.assert(sun > 0.4 && sun < 1, `a white card facing up under Sun has luminance ${sun.toFixed(3)}`);
+        for (const p of LIGHTING_PRESETS) {
+          ui.click(p.id);
+          for (const card of ['up', 'toSun']) {
+            const rgb = await draw(card);
+            ctx.assert(Math.max(...rgb) < 255, `${p.label}: the card facing ${card === 'up' ? 'up' : 'the sun'} clips (${rgb.join(', ')})`);
+            if (card === 'up') {
+              const stops = Math.log2(luminance8(rgb) / sun);
+              ctx.assert(Math.abs(stops) <= 1, `${p.label}: the card facing up is ${stops.toFixed(2)} stops from its brightness under Sun (pixel ${rgb.join(', ')}); the bound is 1`);
+            }
+          }
+        }
+      } finally { ui.dispose(); env.done(); }
+    },
+  },
+  {
+    name: 'look: the Sun preset is today\'s defaults bit for bit (the values, the packed Look uniform, and the picture of the cards after another preset)',
+    break: 'preset-sun-not-default',
+    rule: async (ctx) => {
+      const { env, draw } = await whiteCards(ctx);
+      const ui = mountPresets(env.frame);
+      try {
+        const today = [await draw('up'), await draw('toSun')];
+        ui.click('night');
+        ctx.eq(env.frame.look.skyLux, 3, 'Night is on');
+        ui.click('sun');
+        const look = env.frame.look;
+        for (const key of ['sunLux', 'skyLux', 'ev100']) ctx.assert(Object.is(look[key], DEFAULT_LOOK[key]), `after Sun, ${key} is ${look[key]}, today's is ${DEFAULT_LOOK[key]}`);
+        ctx.assert(look.skyColour.every((c, i) => Object.is(c, DEFAULT_LOOK.skyColour[i])), `after Sun, the sky colour is ${look.skyColour}`);
+        ctx.assert(look.sunDirection.every((c, i) => Object.is(c, DEFAULT_LOOK.sunDirection[i])), 'the sun direction was never touched');
+        const a = new Uint8Array(packLook(look));
+        const b = new Uint8Array(packLook(DEFAULT_LOOK));
+        ctx.assert(a.every((v, i) => v === b[i]), 'the packed Look uniform after Sun is the default one, every byte');
+        const after = [await draw('up'), await draw('toSun')];
+        ctx.eq(after.join('|'), today.join('|'), 'the cards are the same bytes after Night and back to Sun as they were at the start');
+        // the numbers of the design, written out
+        const sun = LIGHTING_PRESETS.find((p) => p.id === 'sun');
+        ctx.eq([sun.sunLux, sun.skyLux, sun.ev100, ...sun.skyColour].join(), '100000,15000,15,0.72,0.84,1', 'the Sun preset: 100,000 lx, 15,000 lx, EV 15, the default sky colour');
+      } finally { ui.dispose(); env.done(); }
+    },
+  },
+  {
+    name: 'look: the exposure slider changes the EV100 and nothing else, and no preset moves the sun\'s direction',
+    break: 'ev-slider-writes-lighting',
+    rule: async (ctx) => {
+      const f = lookFrame();
+      f.setLook({ sunDirection: [0.6, 0.64, -0.48] }); // a start sun's direction
+      const ui = mountPresets(f);
+      try {
+        for (const p of LIGHTING_PRESETS) {
+          ui.click(p.id);
+          ctx.eq(f.look.sunDirection.join(), '0.6,0.64,-0.48', `${p.label} keeps the sun's direction`);
+          const before = { ...f.look };
+          ui.slider('ev100', 30); // EV 10
+          ctx.eq(f.look.ev100, 10, `${p.label}: the slider wrote EV 10`);
+          for (const key of Object.keys(before)) {
+            if (key !== 'ev100') ctx.eq(String(f.look[key]), String(before[key]), `${p.label}: moving the exposure slider changed ${key}`);
+          }
+        }
+      } finally { ui.dispose(); }
+    },
+  },
+  {
+    name: 'look: a lighting preset button shows pressed only while all of the preset\'s values are in the look',
+    break: 'preset-pressed-by-ev',
+    rule: async (ctx) => {
+      const f = lookFrame();
+      const ui = mountPresets(f);
+      try {
+        ctx.eq(ui.pressed().join(), 'sun', 'the defaults are the Sun preset');
+        for (const p of LIGHTING_PRESETS) {
+          ui.click(p.id);
+          ctx.eq(ui.pressed().join(), p.id, `after ${p.label} that preset alone is pressed`);
+          ui.slider('ev100', Math.round(p.ev100 * 3) + 1); // a third of a stop away
+          ctx.eq(ui.pressed().join(), '', `${p.label}: one third of a stop off, nothing is pressed`);
+          ui.click(p.id);
+          ui.slider('skyLux', p.skyLux === 25000 ? 30000 : 25000);
+          ctx.eq(ui.pressed().join(), '', `${p.label}: the sky slider moved, nothing is pressed`);
+          ui.click(p.id);
+          f.setLook({ sunLux: p.sunLux + 1000 }); // another part of the program writes the sun
+          ctx.eq(ui.pressed().join(), '', `${p.label}: the sun's lux changed, nothing is pressed`);
+          ui.click(p.id);
+          f.setLook({ skyColour: [0.3, 0.3, 0.3] });
+          ctx.eq(ui.pressed().join(), '', `${p.label}: the sky colour changed, nothing is pressed`);
+          ui.click(p.id);
+          ctx.eq(ui.pressed().join(), p.id, `${p.label}: pressed again when the preset is written again`);
+        }
+        ui.click('overcast');
+        f.setLook({ ev100: 15 });
+        ctx.eq(ui.pressed().join(), '', 'the exposure of Sun on the lighting of Overcast is no preset');
+      } finally { ui.dispose(); }
     },
   },
 ];

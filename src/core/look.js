@@ -70,13 +70,59 @@ export const LOOK_EXTRAS = Object.freeze({
   sunMoving: false, // a sun slider is held down (set on the first input event of a drag, cleared on release); not in the uniform. J5 draws the cascades C0-C1 while it is true and the rest on release
 });
 
-/** The exposure presets of the design (EV100). */
-export const EV_PRESETS = Object.freeze([
-  { id: 'sun', label: 'Sun', ev100: 15 },
-  { id: 'overcast', label: 'Overcast', ev100: 12 },
-  { id: 'indoor', label: 'Indoor', ev100: 8 },
-  { id: 'night', label: 'Night', ev100: 3 },
-].map(Object.freeze));
+/**
+ * The lighting presets (Sun, Overcast, Indoor, Night). A preset sets the whole lighting, not the exposure alone: the sun's
+ * illuminance, the sky's illuminance and colour, and the EV100 that goes with them. The sun's direction is not a preset's: it
+ * stays where it is (an overcast day keeps the direction, so that going back to Sun finds the sun where it was). A preset that
+ * changed only the EV (the first version) put Night's exposure on a full-daylight scene: 4,096 times too bright, all white.
+ *
+ * The EV is chosen as a light meter would, so that a white card lit by the preset comes out about as bright on screen as under
+ * Sun and never clips: EV100 = log2(E / 2.5) for the horizontal illuminance E on the card (incident-light metering, ISO 100;
+ * Sun: log2(90,000 / 2.5) = 15.1). Sky colours are linear factors on the illuminance, as `DEFAULT_LOOK.skyColour` is.
+ * Card = a white (albedo 1) card facing up; "to the sun" is the worst case for clipping. The sun direction is the default
+ * one (elevation 49 degrees, sin = 0.752). Linear values at the screen, before the sRGB encoding (1 is white):
+ *
+ *   preset    sun lx   sky lx  sky colour            EV100  card up  vs Sun   card to sun, max  why
+ *   Sun       100,000  15,000  .72 .84 1.0 (default)   15    0.71      0        0.92             today's defaults, exactly (taken from DEFAULT_LOOK)
+ *   Overcast        0  20,000  .86 .88 .92              13    0.57    -0.3 st    0.52             bright overcast day (10,000 to 25,000 lx on the ground), a grey sky; EV 13 = log2(20,000 / 2.5)
+ *   Indoor          0     500  .95 .90 .80               8    0.47    -0.6 st    0.43             an office, 500 lx on the desk (EN 12464), warm white; log2(500 / 2.5) = 7.6, taken as 8
+ *   Night           0       3  .50 .60 1.0               0    0.48    -0.6 st    0.70             civil twilight or a dim street light, 3 lx, bluish; EV 0 is the lowest the slider reaches
+ *
+ * The sky colour also paints the background, and with no sun the sky is the one light, so a lit card and the sky behind it have the
+ * same radiance: Overcast, Indoor and Night have a background as bright as their cards. Read "Night" as a picture lit by a dim
+ * bluish light and exposed for it, not as a dark picture.
+ * The sky slider moves in steps of 500 lx, so Night's 3 lx shows at the lowest notch; the value in the look is exact.
+ */
+export const LIGHTING_PRESETS = Object.freeze([
+  {
+    id: 'sun', label: 'Sun', sunLux: DEFAULT_LOOK.sunLux, skyColour: DEFAULT_LOOK.skyColour, skyLux: DEFAULT_LOOK.skyLux, ev100: DEFAULT_LOOK.ev100,
+  },
+  {
+    id: 'overcast', label: 'Overcast', sunLux: 0, skyColour: [0.86, 0.88, 0.92], skyLux: 20000, ev100: 13,
+  },
+  {
+    id: 'indoor', label: 'Indoor', sunLux: 0, skyColour: [0.95, 0.9, 0.8], skyLux: 500, ev100: 8,
+  },
+  {
+    id: 'night', label: 'Night', sunLux: 0, skyColour: [0.5, 0.6, 1.0], skyLux: 3, ev100: 0,
+  },
+].map((p) => Object.freeze({ ...p, skyColour: Object.freeze([...p.skyColour]) })));
+
+/** The patch a lighting preset writes: the sun's illuminance, the sky's illuminance and colour, and the EV100 (never the sun's direction). Fresh arrays. */
+export function presetPatch(preset) {
+  if (isBroken('preset-changes-only-ev')) return { ev100: preset.ev100 }; // planted break: a preset changes the exposure and leaves the sun and the sky as they were
+  return {
+    sunLux: preset.sunLux, skyColour: [...preset.skyColour], skyLux: isBroken('preset-sun-not-default') && preset.id === 'sun' ? preset.skyLux + 1 : preset.skyLux, ev100: preset.ev100, // planted break: Sun is a hair off today's sky
+  };
+}
+
+/** Whether `look` has all of a preset's values (sun lux, sky lux, sky colour, EV100): the preset shows pressed only then. */
+export function presetMatches(preset, look) {
+  const same = (a, b) => Math.abs(a - b) < 1e-9;
+  if (isBroken('preset-pressed-by-ev')) return same(look.ev100, preset.ev100); // planted break: a preset is pressed when its exposure is the look's
+  return same(look.sunLux, preset.sunLux) && same(look.skyLux, preset.skyLux) && same(look.ev100, preset.ev100)
+    && preset.skyColour.every((c, i) => same(look.skyColour[i], c));
+}
 
 /** What the panel's controls reach (the look itself accepts any number). */
 export const LOOK_RANGES = Object.freeze({

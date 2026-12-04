@@ -61,11 +61,22 @@ fn wireBary(vi: u32) -> vec3f {
  * shared edge draws the other half, so a shared edge is `widthPx` wide and a silhouette edge half of it. With 4x MSAA
  * the fragment runs once per pixel and the ramp comes on top of the sample coverage of the silhouette.
  *
+ * The fade. A triangle smaller than the line is all line: its two or three edges cover every pixel it reaches, and a field of
+ * such triangles (a far road seen from a car, a dense mesh at a distance) comes out solid ink. So the coverage is scaled by the
+ * size of the triangle on the screen: its shortest height in pixels (one over the largest gradient length above) over twice the
+ * line width, up to 1. A triangle whose shortest height is `2 * widthPx` or more is not changed (the ramp above is exactly as it
+ * was); a smaller one fades in proportion, so that a field of triangles that are a fraction of a pixel across draws mostly
+ * the fill. The shortest height, not the longest: a sliver (long and thin, as a road is far away) fades like the tiny
+ * triangles it is made of. The signature is the same, so every caller keeps working.
+ *
  * Must be called in uniform control flow in a fragment shader.
  */
 fn wireEdge(bary: vec3f, widthPx: f32) -> f32 {
   let g = sqrt(dpdx(bary) * dpdx(bary) + dpdy(bary) * dpdy(bary));
   let dist = bary / max(g, vec3f(1e-9));
   let nearest = min(dist.x, min(dist.y, dist.z));
-  return clamp(0.5 * widthPx + 0.5 - nearest, 0.0, 1.0);
+  let line = clamp(0.5 * widthPx + 0.5 - nearest, 0.0, 1.0);
+  let height = 1.0 / max(max(g.x, max(g.y, g.z)), 1e-9); // the shortest height of the triangle, in pixels
+  let fade = clamp(height / (2.0 * widthPx), 0.0, 1.0);
+  return line * fade;
 }

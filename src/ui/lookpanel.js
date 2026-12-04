@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The Look tab of the right panel (N): the sun (azimuth, elevation, illuminance), the sky illuminance, the exposure (EV100 in
-// third stops, with the presets Sun, Overcast, Indoor and Night), the toggles of the mode bar with the parameters of each, and
-// Reset (view modes design, sections 4 and 5.1). The container is `#look` in index.html; this fills it.
+// The Look tab of the right panel (N): the lighting presets (Sun, Overcast, Indoor, Night: each sets the sun's and the sky's
+// illuminance, the sky colour and the EV100 together, core/look.js), the sun (azimuth, elevation, illuminance), the sky illuminance,
+// the exposure (EV100 in third stops: its slider changes the exposure and nothing else), the toggles of the mode bar with the
+// parameters of each, and Reset (view modes design, sections 4 and 5.1). A preset button shows pressed only while all of its
+// values are in the look. The container is `#look` in index.html; this fills it.
 //
 // The sun is a vector (core/look.js); the sliders show its angles. The panel writes the sun only when a sun slider moves or Reset
 // is pressed: opening, closing and following other changes never write it, so the default vector stays as it is, bit for bit.
@@ -35,7 +37,7 @@
 
 import { isBroken } from '../core/testhooks.js';
 import {
-  EV_PRESETS, LOOK_RANGES, fullLook, resetPatch, sunAngles, sunVector, wireStartSun,
+  LIGHTING_PRESETS, LOOK_RANGES, fullLook, presetMatches, presetPatch, resetPatch, sunAngles, sunVector, wireStartSun,
 } from '../core/look.js';
 import { MODE_LABELS, TOGGLES } from './viewmodes.js';
 
@@ -111,6 +113,7 @@ export function mountLookPanel(host, ctx) {
   const write = (patch) => {
     writing = true;
     try { frame.setLook(patch); } finally { writing = false; }
+    markPresets(frame.look); // any control can take a preset's value away (the sun slider, the sky slider, the exposure slider)
     if (isBroken('lookpanel-spins') && !spinning && typeof ctx.onFrame === 'function') { // planted break: after the first write every frame asks for the next
       spinning = true;
       offs.push(ctx.onFrame(() => frame.invalidate()));
@@ -189,26 +192,34 @@ export function mountLookPanel(host, ctx) {
   });
   sky.append(skyLux.row);
 
-  const exposure = el('section', 'lp-sec');
-  exposure.append(el('h3', '', 'Exposure'));
+  const lighting = el('section', 'lp-sec');
+  lighting.append(el('h3', '', 'Lighting presets'));
   const presets = el('div', 'lp-presets');
   presets.setAttribute('role', 'group');
-  presets.setAttribute('aria-label', 'Exposure presets');
-  const presetButtons = EV_PRESETS.map((p) => {
-    const b = el('button', 'btn', `${p.label} ${p.ev100}`);
+  presets.setAttribute('aria-label', 'Lighting presets');
+  const presetButtons = LIGHTING_PRESETS.map((p) => {
+    const b = el('button', 'btn', p.label);
     b.type = 'button';
     b.dataset.preset = p.id;
-    b.addEventListener('click', () => { write({ ev100: p.ev100 }); refresh(); });
+    b.title = `${p.label}: sun ${lux(p.sunLux)}, sky ${lux(p.skyLux)}, EV100 ${p.ev100}`;
+    b.addEventListener('click', () => { write(presetPatch(p)); refresh(); });
     presets.append(b);
     return { p, b };
   });
+  lighting.append(presets);
+
+  const exposure = el('section', 'lp-sec');
+  exposure.append(el('h3', '', 'Exposure'));
+  const markPresets = (look) => { for (const { p, b } of presetButtons) b.setAttribute('aria-pressed', String(presetMatches(p, fullLook(look)))); };
   const ev = slider({
     name: 'ev100', label: 'EV100', min: LOOK_RANGES.ev100[0] * 3, max: LOOK_RANGES.ev100[1] * 3, step: 1, // third stops
     format: (v) => (Number.isInteger(v) ? String(v) : v.toFixed(1)), toSlider: (v) => Math.round(v * 3), fromSlider: (s) => s / 3,
-    onValue: (v) => { write({ ev100: v }); markPresets(v); },
+    onValue: (v) => {
+      // planted break: the exposure slider writes the Sun preset's sun and sky as well (it changes the exposure and nothing else)
+      write(isBroken('ev-slider-writes-lighting') ? { ev100: v, sunLux: LIGHTING_PRESETS[0].sunLux, skyLux: LIGHTING_PRESETS[0].skyLux } : { ev100: v });
+    },
   });
-  exposure.append(presets, ev.row);
-  const markPresets = (value) => { for (const { p, b } of presetButtons) b.setAttribute('aria-pressed', String(Math.abs(p.ev100 - value) < 1e-9)); };
+  exposure.append(ev.row);
 
   // ---- the toggles with their parameters
 
@@ -271,7 +282,7 @@ export function mountLookPanel(host, ctx) {
     refresh();
   });
 
-  root.append(sun, sky, exposure, toggles, reset);
+  root.append(lighting, sun, sky, exposure, toggles, reset);
   host.append(style, root);
 
   // ---- keeping the controls up to date
@@ -308,7 +319,7 @@ export function mountLookPanel(host, ctx) {
     sunLux.set(look.sunLux);
     skyLux.set(look.skyLux);
     ev.set(look.ev100);
-    markPresets(look.ev100);
+    markPresets(look);
     for (const c of controls) c.set(look);
     refreshToggles();
   }
