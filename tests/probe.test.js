@@ -144,6 +144,44 @@ async function climb(env, { slope, mode, fast, seconds, rttMs }) {
 
 export const tests = [
   {
+    name: 'probe: in orbit over real ground a drag down stops with the eye 0.5 m above it, then the loop owes nothing; high above the ground no probe is sent',
+    break: 'orbit-ignores-ground',
+    rule: async (ctx) => {
+      const env = await open(ctx, [GROUND]);
+      try {
+        const f = env.frame;
+        const fc = f.flycam;
+        ctx.eq(fc.mode, 'orbit', 'a file opens in orbit');
+        const aim = (distance, elevation) => { f.camera.setView({ target: [0, 1, 0], distance, azimuth: 0.5, elevation }); fc.pivot = [0, 1, 0]; fc.orbitDistance = distance; };
+        aim(8, 0.6);
+        const step = async () => { env.clock += 1000 / 30; const p = f.askProbe(env.clock); if (p) await p; };
+        await step(); // standing still
+        ctx.eq(fc.probeAt, null, 'standing still: no probe was sent');
+        let low = Infinity;
+        for (let i = 0; i < 150; i++) { fc.orbit(0.003, -0.03); low = Math.min(low, f.camera.eye[1]); await step(); }
+        for (let i = 0; i < 6; i++) { env.clock += 100; await step(); } // the answers of the last moves
+        ctx.assert(fc.ground !== null && Math.abs(fc.ground) < 2e-3, `the probe found the ground (${fc.ground})`);
+        ctx.assert(low >= 0.5 - 5e-3, `the eye never went below 0.5 m above the ground (lowest ${low})`);
+        ctx.near(f.camera.eye[1], 0.5, 5e-3, 'it stopped at 0.5 m');
+        ctx.eq(fc.pivot.join(), [0, 1, 0].join(), 'the pivot did not move');
+        ctx.eq(fc.busy(), false, 'after the drag the loop owes nothing');
+        ctx.eq(fc.inFlight, false, 'and no probe is in flight');
+        // high above the ground (the lowest point of the file is 0): turning asks nothing, and coming down asks again
+        f.setMode('free'); f.setMode('orbit'); // a new orbit: nothing is known about the ground
+        aim(100, 1.4); // the eye is 100 m up, 17 m from the middle of the ground
+        await step();
+        const sent = f.probe.stats().requests;
+        for (let i = 0; i < 30; i++) { fc.orbit(0.01, 0); env.clock += 40; await step(); }
+        ctx.eq(f.probe.stats().requests, sent, `thirty moves high above the ground sent no probe (eye ${f.camera.eye.join()})`);
+        ctx.eq(fc.busy(), false, 'and nothing is owed');
+        aim(8, 0.6);
+        for (let i = 0; i < 10; i++) { fc.orbit(0.01, 0); env.clock += 40; await step(); }
+        ctx.assert(f.probe.stats().requests > sent, 'a view near the ground asks again');
+        ctx.assert(fc.ground !== null && Math.abs(fc.ground) < 2e-3, `and finds the ground (${fc.ground})`);
+      } finally { env.done(); }
+    },
+  },
+  {
     name: 'probe: over flat ground the eye settles 1.6 m up walking and 1.2 m driving; a raised edge under half the footprint counts, and crossing a 0.15 m step is a glide to +0.15',
     break: 'probe-depth-compare-flipped',
     rule: async (ctx) => {

@@ -14,11 +14,13 @@
 
 // The fly camera's rules (no GPU): the speeds, that they do not depend on the frame rate, the
 // modifier, the pitch and yaw limits, what a mode switch keeps, free flight, the wheel, the eased eye
-// height, when a ground probe is asked for, and orbit as an operation on the one camera state.
+// height, when a ground probe is asked for, orbit as an operation on the one camera state, and the eye that
+// stops above the ground in orbit.
 
-import { Camera, MAX_PITCH } from '../src/core/camera.js';
+import { Camera, MAX_PITCH, viewAngles } from '../src/core/camera.js';
 import {
   FlyCam, noIntents, MAX_DT, MAX_STEP_UP, STEP_UP_PER_METRE, MAX_PROBE_ALLOWANCE, ORBIT_PIVOT_DISTANCE, PROBE_INTERVAL_MS, ORBIT_STEP,
+  MIN_EYE_ABOVE_GROUND, ORBIT_PROBE_HEIGHT, ORBIT_REPROBE_DISTANCE,
 } from '../src/core/flycam.js';
 
 const deg = Math.PI / 180;
@@ -41,6 +43,58 @@ function hold(fc, keys, seconds, fps = 60) {
   const steps = Math.round(seconds * fps);
   for (let i = 0; i < steps; i++) fc.update(1 / fps, intents);
 }
+
+const TICK = 1000 / 60;
+
+/**
+ * An orbit camera looking at `pivot` from `distance`, from the side `azimuth` and the height `elevation` (radians), as the frame leaves it
+ * when a file was opened: the ground forgotten (the orbit begins where the eye is) and, when given, the file's box known.
+ */
+function orbitAt(pivot, distance, azimuth, elevation, box = null) {
+  const camera = new Camera();
+  const fc = new FlyCam(camera);
+  camera.setView({ target: pivot, distance, azimuth, elevation });
+  fc.pivot = pivot.slice();
+  fc.orbitDistance = distance;
+  fc._forgetGround();
+  if (box) fc.setBox(box);
+  return { camera, fc };
+}
+
+/**
+ * The frame loop's part for a fly camera: a clock, and a probe asked for by the camera's own rules (`probeQuery`), answered `lag`
+ * ms later with `groundOf(x, z)`, the height of the surface under the point or null, found only below the height the probe starts at.
+ * `probes` lists every probe sent.
+ */
+function loopOf(fc, groundOf, lag = 20) {
+  const sim = {
+    clock: 1000, probes: [], pending: null,
+    tick() {
+      sim.clock += TICK;
+      if (sim.pending && sim.clock >= sim.pending.at) { const y = sim.pending.y; sim.pending = null; fc.probeResult(y); }
+      const q = fc.probeQuery(sim.clock);
+      if (q) {
+        fc.probeSent(sim.clock, q);
+        sim.probes.push({ at: sim.clock, q });
+        const y = groundOf(q.x, q.z);
+        sim.pending = { at: sim.clock + lag, y: y !== null && y <= q.top ? y : null };
+      }
+    },
+    /** `n` ticks, each after `move(i)` (the user's input of that tick). */
+    run(n, move = null) { for (let i = 0; i < n; i++) { if (move) move(i); sim.tick(); } },
+  };
+  return sim;
+}
+
+/** The camera knows the ground `y` at `at` ([x, z], by default under its eye), as a probe would have told it. */
+function learn(fc, y, at = [fc.camera.eye[0], fc.camera.eye[2]]) {
+  fc.ground = y;
+  fc.groundAt = at;
+  fc.groundTop = y;
+  fc.groundFound = true;
+}
+
+const atLeast = MIN_EYE_ABOVE_GROUND - 1e-9;
 
 const cube = (centre, half) => ({ min: centre.map((v) => v - half), max: centre.map((v) => v + half), cube: true });
 
@@ -752,6 +806,382 @@ export const tests = [
         ctx.near(dot(move, right0), sign * 25 * Math.cos(pitch0) * Math.sin(15 * deg), 1e-6, `turns ${sign}: the eye moved along the old right vector, to the ${sign > 0 ? 'right' : 'left'}`);
         ctx.near(move[1], 0, 1e-9, 'and not up or down');
       }
+    },
+  },
+  {
+    name: 'flycam: an orbit drag towards the ground stops with the eye 0.5 m above it, keeps the pivot and the distance, and the eye can leave again',
+    break: 'orbit-ignores-ground',
+    rule: async (ctx) => {
+      for (const ground of [0, 3.2]) {
+        const pivot = [0, 2 + ground, 0];
+        const { camera, fc } = orbitAt(pivot, 12, 0.5, 0.6);
+        const sim = loopOf(fc, () => ground);
+        sim.run(5); // standing still
+        let low = Infinity;
+        sim.run(400, () => { fc.orbit(0.004, -0.02); low = Math.min(low, camera.eye[1]); }); // down towards the ground, a little round it
+        ctx.eq(fc.ground, ground, `${ground} m: the probe found the ground`);
+        low = Math.min(low, camera.eye[1]);
+        ctx.assert(low >= ground + atLeast, `${ground} m: the eye never went below 0.5 m above the ground (lowest ${low})`);
+        ctx.near(camera.eye[1], ground + MIN_EYE_ABOVE_GROUND, 1e-6, `${ground} m: and it stopped there, not short of it`);
+        ctx.eq(fc.pivot.join(), pivot.join(), `${ground} m: the pivot did not move`);
+        ctx.near(gap(camera.eye, pivot), 12, 1e-9, `${ground} m: the distance to the pivot is the same`);
+        const f = camera.forward;
+        for (let c = 0; c < 3; c++) ctx.near(f[c], (pivot[c] - camera.eye[c]) / 12, 1e-9, `${ground} m: the view still looks at the pivot, component ${c}`);
+        const at = camera.eye.slice();
+        sim.run(60, () => fc.orbit(0, -0.02));
+        ctx.near(camera.eye[1], at[1], 1e-9, `${ground} m: dragging on does not take it lower`);
+        sim.run(10, () => fc.orbit(0, 0.05));
+        ctx.assert(camera.eye[1] > at[1] + 1, `${ground} m: dragging the other way takes the eye up again (${camera.eye[1]})`);
+      }
+    },
+  },
+  {
+    name: 'flycam: the wheel towards a pivot under the ground stops where the eye is 0.5 m above the ground, the pivot stays, and the wheel can move away again',
+    break: 'orbit-clamp-moves-pivot',
+    rule: async (ctx) => {
+      // the pivot is 3 m under the ground (a basement), the eye looks down at it
+      const pivot = [0, -3, 0];
+      const down = orbitAt(pivot, 15, 0.5, 0.7);
+      const simDown = loopOf(down.fc, () => 0);
+      simDown.run(5);
+      let low = Infinity;
+      simDown.run(200, () => { down.fc.wheel(-50); low = Math.min(low, down.camera.eye[1]); });
+      low = Math.min(low, down.camera.eye[1]);
+      ctx.assert(low >= atLeast, `looking down: the eye never went below 0.5 m above the ground (lowest ${low})`);
+      ctx.near(down.camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-6, 'looking down: it stopped at 0.5 m above the ground');
+      ctx.eq(down.fc.pivot.join(), pivot.join(), 'looking down: the pivot did not move');
+      ctx.near(down.fc.orbitDistance, (MIN_EYE_ABOVE_GROUND + 3) / Math.sin(0.7), 1e-6, 'looking down: the distance is where the line to the pivot meets the limit');
+      ctx.near(gap(down.camera.eye, pivot), down.fc.orbitDistance, 1e-9, 'and the orbit distance is the real one');
+      simDown.run(10, () => down.fc.wheel(300));
+      ctx.assert(down.fc.orbitDistance > 6.5, `looking down: the wheel moves away again (${down.fc.orbitDistance} m)`);
+      // the pivot high above, the eye under it looking up: moving away lowers the eye
+      const up = orbitAt([0, 6, 0], 8, 0.5, -0.5);
+      const simUp = loopOf(up.fc, () => 0);
+      simUp.run(5);
+      simUp.run(200, () => up.fc.wheel(5));
+      ctx.near(up.camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-6, 'looking up: moving away stopped at 0.5 m above the ground');
+      ctx.eq(up.fc.pivot.join(), [0, 6, 0].join(), 'looking up: the pivot did not move');
+      ctx.near(up.fc.orbitDistance, (6 - MIN_EYE_ABOVE_GROUND) / Math.sin(0.5), 1e-6, 'looking up: the distance is the one at the limit');
+    },
+  },
+  {
+    name: 'flycam: a pan cannot sink the eye under the ground: it slides on at 0.5 m, and the pivot goes with the eye',
+    break: 'orbit-pan-ignores-ground',
+    rule: async (ctx) => {
+      const { camera, fc } = orbitAt([0, 3, 0], 10, 0.5, 0);
+      const sim = loopOf(fc, () => 0);
+      sim.run(5);
+      sim.run(3, () => fc.pan(0.02, 0)); // a first move: the ground under the eye is found
+      ctx.eq(fc.ground, 0, 'the ground is known');
+      const offset = [0, 1, 2].map((c) => fc.pivot[c] - camera.eye[c]);
+      sim.run(10, () => fc.pan(0, -0.1)); // 1.15 m a time, straight down
+      ctx.near(camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-9, 'a pan down stopped at 0.5 m above the ground');
+      for (let c = 0; c < 3; c++) ctx.near(fc.pivot[c] - camera.eye[c], offset[c], 1e-9, `the pivot kept its place against the eye, component ${c}`);
+      const x0 = camera.eye[0];
+      sim.run(10, () => fc.pan(0.1, -0.1));
+      ctx.near(camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-9, 'a pan sideways and down slides along at 0.5 m');
+      ctx.assert(Math.abs(camera.eye[0] - x0) > 5 || Math.abs(camera.eye[2]) > 5, 'the sideways part of the pan went on');
+      sim.run(5, () => fc.pan(0, 0.1));
+      ctx.assert(camera.eye[1] > 3, `a pan up lifts the eye (${camera.eye[1]})`);
+    },
+  },
+  {
+    name: 'flycam: orbit steps, the views, and framing keep the eye 0.5 m above the ground when the pivot is on it, and keep the pivot and the distance',
+    break: 'orbit-cuts-ignore-ground',
+    rule: async (ctx) => {
+      const flat = (pivot, d) => { const o = orbitAt(pivot, d, 0.5, 0); learn(o.fc, 0, [pivot[0], pivot[2]]); return o; }; // the ground is known round the pivot
+      // a step down from the horizon
+      const a = flat([0, 1, 0], 3);
+      a.fc.orbitStep(0, -1);
+      ctx.near(a.camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-9, 'an orbit step down stops at 0.5 m');
+      ctx.near(gap(a.camera.eye, a.fc.pivot), 3, 1e-9, 'with the distance kept');
+      a.fc.orbitStep(0, -1);
+      ctx.assert(a.camera.eye[1] >= atLeast, 'and another step does not go under');
+      a.fc.orbitStep(0, 3);
+      ctx.assert(a.camera.eye[1] > 1, 'a step up lifts it');
+      // the side views of a pivot on the ground
+      for (const id of ['front', 'back', 'right', 'left', 'top']) {
+        const o = flat([0, 0.2, 0], 3);
+        o.fc.viewFrom(id);
+        ctx.assert(o.camera.eye[1] >= atLeast, `${id}: the eye is not under the ground (${o.camera.eye[1]})`);
+        ctx.near(gap(o.camera.eye, [0, 0.2, 0]), 3, 1e-9, `${id}: the distance is kept`);
+        ctx.eq(o.fc.pivot.join(), [0, 0.2, 0].join(), `${id}: the pivot is kept`);
+        ctx.near(o.camera.yaw, viewAngles(id).yaw, 1e-12, `${id}: the yaw is the view's`);
+      }
+      // framing a flat box on the ground
+      const b = flat([0, 0.2, 0], 3);
+      b.camera.setPose({ yaw: 0.5, pitch: 0 });
+      ctx.eq(b.fc.frameBox([-0.3, 0.1, -0.3], [0.3, 0.3, 0.3], 1), true, 'framed');
+      ctx.assert(b.camera.eye[1] >= atLeast, `framing: the eye is not under the ground (${b.camera.eye[1]})`);
+      ctx.near(b.fc.pivot[1], 0.2, 1e-12, 'framing: the pivot is the centre of the box');
+    },
+  },
+  {
+    name: 'flycam: the Bottom view puts the eye under the ground on purpose, and neither a later probe answer nor the clamp lifts it; the eye may rise from there',
+    break: 'orbit-bottom-view-clamped',
+    rule: async (ctx) => {
+      const { camera, fc } = orbitAt([0, 1, 0], 3, 0.5, 0.3);
+      learn(fc, 0);
+      fc.viewFrom('bottom');
+      ctx.near(camera.eye[1], -2, 1e-12, 'the eye is 3 m under the pivot: under the ground');
+      ctx.eq(camera.pitch, Math.PI / 2, 'looking exactly straight up');
+      ctx.eq(fc.pivot.join(), [0, 1, 0].join(), 'the pivot stays');
+      // a probe answer for the place under the pivot
+      fc.probeSent(5000, { x: 0, z: 0 });
+      fc.probeResult(0);
+      ctx.near(camera.eye[1], -2, 1e-12, 'the answer does not lift the Bottom view');
+      fc.orbit(0, -0.3);
+      ctx.assert(camera.eye[1] <= -2 + 1e-9, 'a drag that would take it lower does not');
+      fc.orbit(0, 0.3);
+      ctx.assert(camera.eye[1] > -2 + 0.1, `a drag the other way lifts the eye (${camera.eye[1]})`);
+      // the other views from here are clamped again
+      fc.viewFrom('front');
+      ctx.assert(camera.eye[1] >= atLeast, 'the Front view is above the ground');
+    },
+  },
+  {
+    name: 'flycam: where no ground is known under the eye a move is allowed, and the answer that finds the ground lifts an eye that went under it, with the pivot and the distance kept',
+    break: 'orbit-late-answer-ignored',
+    rule: async (ctx) => {
+      const pivot = [0, 2, 0];
+      const { camera, fc } = orbitAt(pivot, 12, 0.5, 0.6);
+      const sim = loopOf(fc, () => 0);
+      sim.run(3);
+      ctx.eq(fc.ground, null, 'nothing is known about the ground yet');
+      fc.orbit(0, -0.05); // the first move: a probe is asked for at the next tick
+      sim.tick();
+      ctx.eq(sim.probes.length, 1, 'the first move asked for a probe');
+      fc.orbit(0, -1.4); // and the eye is under the ground before the answer comes
+      ctx.assert(camera.eye[1] < -3, `the move was allowed: no ground was known (${camera.eye[1]})`);
+      sim.run(10);
+      ctx.eq(fc.ground, 0, 'the answer found the ground');
+      ctx.near(camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-9, 'and the eye was lifted to 0.5 m above it');
+      ctx.eq(fc.pivot.join(), pivot.join(), 'the pivot did not move');
+      ctx.near(gap(camera.eye, pivot), 12, 1e-9, 'the distance is the same');
+    },
+  },
+  {
+    name: 'flycam: in orbit high above the scene no probe is asked for; close to the ground, one about every 100 ms while the eye moves',
+    break: 'orbit-probes-when-high',
+    rule: async (ctx) => {
+      const { camera, fc } = orbitAt([0, 10, 0], 300, 0.5, 0.7, { min: [-100, 0, -100], max: [100, 20, 100] });
+      const sim = loopOf(fc, () => 0);
+      sim.run(5);
+      ctx.assert(camera.eye[1] > 200, `the eye is far up (${camera.eye[1]} m)`);
+      ctx.eq(fc.busy(), false, 'standing still asks for nothing');
+      sim.run(120, () => fc.orbit(0.005, 0)); // two seconds of turning
+      sim.run(120, () => { fc.orbit(0.005, 0); fc.wheel(0.5); });
+      ctx.eq(sim.probes.length, 0, 'four seconds of turning and zooming high above the top of the file asked for none');
+      ctx.eq(fc.ground, null, 'and no ground is known');
+      // coming down: the first probe is asked for when the eye is within the height limit of the top of the file
+      sim.run(40, () => fc.wheel(-60));
+      ctx.assert(sim.probes.length > 0 && fc.ground === 0, `coming down towards the file asks, and finds the ground (${sim.probes.length} probes, eye ${camera.eye[1].toFixed(1)} m)`);
+      // down to a view near the ground, then to one at the height limit
+      camera.setView({ target: [0, 10, 0], distance: 12, azimuth: 0.5, elevation: 0.6 }); // the eye is 17 m up
+      fc.orbitDistance = 12;
+      fc.pivot = [0, 10, 0];
+      const before = sim.probes.length;
+      const t0 = sim.clock;
+      sim.run(180, () => fc.orbit(0.004, 0)); // three seconds
+      const per = (sim.probes.length - before) / ((sim.clock - t0) / 1000);
+      ctx.assert(per > 8 && per < 10.5, `near the ground about ten probes a second (${per.toFixed(2)})`);
+      camera.setView({ target: [0, 20 + ORBIT_PROBE_HEIGHT + 10, 0], distance: 12, azimuth: 0.5, elevation: 0.6 }); // the eye is more than 50 m above the top of the box (20 m)
+      fc.pivot = [0, 20 + ORBIT_PROBE_HEIGHT + 10, 0];
+      const high = sim.probes.length;
+      sim.run(60, () => fc.orbit(0.004, 0));
+      ctx.eq(sim.probes.length, high, 'with the eye more than the height limit above the top of the file: none');
+      // the start view of a big file, where no ground has been found yet: the lowest point of the file stands for it
+      const start = new FlyCam(new Camera());
+      start.home({ cameras: [], box: { min: [-500, 0, -500], max: [500, 80, 500] } }, 16 / 9);
+      const simStart = loopOf(start, () => 0);
+      simStart.run(5);
+      simStart.run(120, () => start.orbit(0.01, 0));
+      ctx.assert(start.camera.eye[1] > ORBIT_PROBE_HEIGHT, `the start view is high (${start.camera.eye[1]} m)`);
+      ctx.eq(simStart.probes.length, 0, 'turning the overview of a big file, with no ground found yet: no probe');
+    },
+  },
+  {
+    name: 'flycam: with no ground under an orbit (a file in the sky) a move asks once, and again only after 10 m of moving',
+    break: 'orbit-empty-probes-always',
+    rule: async (ctx) => {
+      const { camera, fc } = orbitAt([0, 50, 0], 20, 0.5, 0.4);
+      const sim = loopOf(fc, () => null);
+      sim.run(5);
+      const e0 = camera.eye.slice();
+      sim.run(180, () => fc.orbit(0.002, 0)); // a few metres in three seconds
+      const moved = gap(camera.eye, e0);
+      ctx.assert(moved > 1 && moved < ORBIT_REPROBE_DISTANCE, `the eye moved ${moved.toFixed(1)} m`);
+      ctx.eq(sim.probes.length, 1, 'one probe, which found nothing');
+      ctx.eq(fc.ground, null, 'no ground is known');
+      ctx.eq(fc.busy(), false, 'and the loop may sleep');
+      fc.pan(1, 0); // 20 m or so to the side
+      sim.run(10);
+      ctx.eq(sim.probes.length, 2, 'moving further than ORBIT_REPROBE_DISTANCE asks again');
+    },
+  },
+  {
+    name: 'flycam: after an orbit drag stops at most one more probe is asked for, and then nothing is owed, so the frame loop sleeps',
+    break: 'orbit-idle-probes',
+    rule: async (ctx) => {
+      const { camera, fc } = orbitAt([0, 2, 0], 12, 0.5, 0.6);
+      const sim = loopOf(fc, () => 0);
+      sim.run(30);
+      ctx.eq(sim.probes.length, 0, 'standing still: no probe');
+      ctx.eq(fc.busy(), false, 'and nothing owed');
+      sim.run(60, () => fc.orbit(0.01, -0.01));
+      const during = sim.probes.length;
+      ctx.assert(during >= 8 && during <= 11, `a second of dragging: ${during} probes (about ten)`);
+      sim.run(3); // the last answer
+      const rev = camera.revision;
+      const after = sim.probes.length;
+      sim.run(120); // the drag has stopped
+      ctx.assert(sim.probes.length - after <= 1, `after the drag stopped ${sim.probes.length - after} more probes (at most one)`);
+      ctx.eq(camera.revision, rev, 'a probe answer does not move an eye that is above the ground');
+      ctx.eq(fc.inFlight, false, 'no probe in flight');
+      ctx.eq(fc.busy(), false, 'nothing owed: the loop may sleep');
+      ctx.eq(fc.probeQuery(sim.clock + 10000), null, 'and a probe asked for much later would still be none');
+    },
+  },
+  {
+    name: 'flycam: free flight is not limited by the ground: from an orbit that knew it, the eye flies under it, and no probe is asked for',
+    break: 'free-mode-clamped',
+    rule: async (ctx) => {
+      const { camera, fc } = orbitAt([0, 3, 0], 10, 0.5, 0.3);
+      learn(fc, 0);
+      fc.setMode('free');
+      camera.setPose({ eye: [0, 3, 0], yaw: 0, pitch: 0 });
+      hold(fc, { down: true }, 2);
+      ctx.assert(camera.eye[1] < -20, `flying down for two seconds at 14 m/s: the eye is at ${camera.eye[1]} m`);
+      ctx.eq(fc.probeQuery(100000), null, 'no probe in free flight');
+      ctx.eq(fc.busy(), false, 'and nothing owed');
+    },
+  },
+  {
+    name: 'flycam: high above the scene is measured from the top of the file, not its lowest point: a file with a deep foundation, or a hilltop orbit over a valley, still keeps the eye off the ground',
+    break: 'orbit-skip-uses-floor',
+    rule: async (ctx) => {
+      // a file whose lowest point is 60 m under the ground that is orbited (a foundation, a tunnel, one stray vertex)
+      {
+        const { camera, fc } = orbitAt([0, 2, 0], 12, 0.5, 0.6, { min: [-100, -60, -100], max: [100, 20, 100] });
+        const sim = loopOf(fc, () => 0);
+        sim.run(5);
+        let low = Infinity;
+        sim.run(300, () => { fc.orbit(0.004, -0.02); low = Math.min(low, camera.eye[1]); });
+        low = Math.min(low, camera.eye[1]);
+        ctx.assert(sim.probes.length > 5, `the deep file: probes were asked for (${sim.probes.length})`);
+        ctx.eq(fc.ground, 0, 'the deep file: the ground was found');
+        ctx.assert(low >= atLeast - 5e-3, `the deep file: the eye never went below 0.5 m above the ground (lowest ${low})`);
+        ctx.near(camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-6, 'the deep file: and it stopped at 0.5 m');
+      }
+      // a hill 100 m above the valley floor the ground of which was found last: the box reaches the top of the hill
+      {
+        const hill = (x, z) => (Math.abs(x) < 60 && Math.abs(z) < 60 ? 100 : 0);
+        const { camera, fc } = orbitAt([0, 101, 0], 12, 0.5, 0.6, { min: [-300, 0, -300], max: [300, 120, 300] });
+        learn(fc, 0, [200, 200]); // the valley floor is the ground found last
+        const sim = loopOf(fc, hill);
+        sim.run(5);
+        ctx.assert(camera.eye[1] > ORBIT_PROBE_HEIGHT, `the eye is ${camera.eye[1].toFixed(0)} m up, more than 50 m above the valley floor`);
+        let low = Infinity;
+        sim.run(300, () => { fc.orbit(0.004, -0.02); low = Math.min(low, camera.eye[1]); });
+        low = Math.min(low, camera.eye[1]);
+        ctx.eq(fc.ground, 100, 'the hill: the ground of the hill was found');
+        ctx.assert(low >= 100 + atLeast - 5e-3, `the hill: the eye never went below 0.5 m above the hill (lowest ${low})`);
+        ctx.near(camera.eye[1], 100 + MIN_EYE_ABOVE_GROUND, 1e-6, 'the hill: and it stopped at 0.5 m above it');
+      }
+    },
+  },
+  {
+    name: 'flycam: the box of the file is dropped when a file is opened again in place (no `home`): then an eye high above the old box asks for a probe again',
+    break: 'orbit-box-kept-on-reload',
+    rule: async (ctx) => {
+      const box = { min: [-50, 0, -50], max: [50, 20, 50] };
+      const { camera, fc } = orbitAt([0, 10, 0], 100, 0.5, 0.7);
+      fc.home({ cameras: [], box }, 1.6); // a new file, as the frame opens it
+      fc._forgetGround(); // and the frame's own call that follows
+      camera.setView({ target: [0, 10, 0], distance: 100, azimuth: 0.5, elevation: 0.7 }); // the eye is 74 m up: more than 50 m above the top of the box
+      fc.pivot = [0, 10, 0];
+      fc.orbitDistance = 100;
+      const sim = loopOf(fc, () => 0);
+      sim.run(5);
+      sim.run(60, () => fc.orbit(0.005, 0));
+      ctx.assert(camera.eye[1] > box.max[1] + 50, `the eye is high above the box (${camera.eye[1]} m)`);
+      ctx.eq(sim.probes.length, 0, 'a new file: turning high above its box asks for nothing');
+      fc._forgetGround(); // the same file is opened again (a reload): the frame does not say what the new box is
+      sim.run(60, () => fc.orbit(0.005, 0));
+      ctx.assert(sim.probes.length > 0, `after a reload, without a box, a move asks for a probe (${sim.probes.length})`);
+      ctx.eq(fc.ground, 0, 'and finds the ground');
+    },
+  },
+  {
+    name: 'flycam: a fast, low sideways drag at 60 m from the pivot never takes the eye under the limit: the ground found last counts wherever the eye is, until a newer answer replaces it',
+    break: 'orbit-ground-radius',
+    rule: async (ctx) => {
+      const { camera, fc } = orbitAt([0, 20, 0], 60, 0.5, 0.3);
+      const sim = loopOf(fc, () => 0);
+      sim.run(5);
+      sim.run(200, () => fc.orbit(0.004, -0.02)); // down to the ground
+      ctx.eq(fc.ground, 0, 'the ground was found');
+      ctx.near(camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-6, 'and the eye stopped at 0.5 m above it');
+      let low = Infinity;
+      let far = 0;
+      const e0 = camera.eye.slice();
+      sim.run(150, () => { // 72 m a second sideways, and a little down all the time
+        fc.orbit(0.02, -0.002);
+        low = Math.min(low, camera.eye[1]);
+        far = Math.max(far, Math.hypot(camera.eye[0] - e0[0], camera.eye[2] - e0[2]));
+      });
+      ctx.assert(far > 50, `the eye went far round (${far.toFixed(0)} m from where it was)`);
+      ctx.assert(low >= MIN_EYE_ABOVE_GROUND - 0.05, `the eye was never more than 0.05 m under the limit (lowest ${low})`);
+      ctx.eq(fc.pivot.join(), [0, 20, 0].join(), 'the pivot did not move');
+    },
+  },
+  {
+    name: 'flycam: a first move that goes under the ground before any probe was asked is lifted by the first answer: the probe starts from where the orbit began, not from under the ground',
+    break: 'orbit-probe-from-eye',
+    rule: async (ctx) => {
+      const pivot = [0, 0.4, 0];
+      const { camera, fc } = orbitAt(pivot, 10, 0.5, 0.1); // the eye is 1.4 m up, 10 m from the pivot
+      ctx.near(camera.eye[1], 1.4, 0.01, 'the eye is about 1.4 m up');
+      const sim = loopOf(fc, () => 0);
+      sim.run(5);
+      fc.orbit(0, -0.6); // one flick down: the eye is 4.4 m under the ground before anything is known
+      ctx.assert(camera.eye[1] < -4, `the move was allowed (${camera.eye[1]})`);
+      sim.run(10);
+      ctx.eq(fc.ground, 0, 'the first answer found the ground');
+      ctx.near(camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-9, 'and the eye was lifted to 0.5 m above it');
+      ctx.eq(fc.pivot.join(), pivot.join(), 'the pivot did not move');
+      ctx.near(gap(camera.eye, pivot), 10, 1e-9, 'the distance is the same');
+      // the reference is set where the orbit begins in each way of beginning one: a switch from another mode, and a start view
+      const w = orbitAt(pivot, 10, 0.5, 0.1);
+      w.fc.setMode('walk');
+      w.camera.setPose({ eye: [0, 1.6, 5] });
+      w.fc.setMode('orbit');
+      ctx.eq(w.fc.orbitRef.join(), [0, 1.6, 5].join(), 'a switch to orbit keeps the eye of that moment as the reference');
+      const h = new FlyCam(new Camera());
+      h.home({ cameras: [], box: { min: [-5, 0, -5], max: [5, 3, 5] } }, 1.6);
+      ctx.eq(h.orbitRef.join(), h.camera.eye.join(), 'a start view too');
+    },
+  },
+  {
+    name: 'flycam: while the Bottom view holds the eye under the ground the wheel goes both ways; once the eye is back above the ground the clamp holds again',
+    break: 'orbit-bottom-wheel-blocked',
+    rule: async (ctx) => {
+      const { camera, fc } = orbitAt([0, 1, 0], 3, 0.5, 0.3);
+      learn(fc, 0);
+      fc.viewFrom('bottom');
+      ctx.near(camera.eye[1], -2, 1e-12, 'the Bottom view: the eye is 3 m under the pivot, under the ground');
+      fc.wheel(300); // away from the pivot
+      ctx.near(fc.orbitDistance, 3 * Math.exp(0.3), 1e-9, `zooming out works (${fc.orbitDistance} m)`);
+      ctx.near(camera.eye[1], 1 - fc.orbitDistance, 1e-9, 'the eye is further down');
+      fc.wheel(-300); // and back
+      ctx.near(fc.orbitDistance, 3, 1e-9, 'zooming in works');
+      fc.wheel(-1000);
+      ctx.assert(camera.eye[1] > -2, `zooming in lifts the eye (${camera.eye[1]})`);
+      fc.wheel(-1000);
+      ctx.assert(camera.eye[1] >= MIN_EYE_ABOVE_GROUND, `up above the ground again (${camera.eye[1]})`);
+      fc.wheel(1500); // away again: the eye may not go back under
+      ctx.near(camera.eye[1], MIN_EYE_ABOVE_GROUND, 1e-9, 'out of the hole, the wheel stops at 0.5 m above the ground');
+      ctx.eq(fc.pivot.join(), [0, 1, 0].join(), 'the pivot stayed where it was');
     },
   },
 ];

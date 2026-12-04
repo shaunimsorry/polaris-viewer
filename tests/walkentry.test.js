@@ -451,4 +451,28 @@ export const tests = [
       }
     },
   },
+  {
+    name: 'walk entry: Drive pressed while a ground probe of the orbit drag is still in flight waits for it and starts on the ground, not in the air',
+    break: 'walk-entry-probe-busy',
+    rule: async (ctx) => {
+      const env = await setup(ctx, town());
+      try {
+        const f = env.frame;
+        await f.ensureProbe();
+        env.context.picker = null; // no picks: the eye goes to the pivot's x and z, and the ground there is asked of the probe
+        await orbitFrom(env, [100, 150, -20], 0, -0.3, [100, 5, 40]);
+        f.askProbe(env.clock); // a look of the loop at the view before the drag: nothing is asked
+        f.flycam.orbit(0.01, 0); // the last move of a drag: the frame asks for a probe, and it is not answered yet
+        env.clock += 1000;
+        const pending = f.askProbe(env.clock);
+        ctx.assert(pending && f.probe.busy, 'the orbit drag has a probe in flight');
+        await env.hooks.setMode('drive');
+        const e = f.camera.eye;
+        ctx.assert(Math.abs(e[0] - 100) < 1e-6 && Math.abs(e[2] - 40) < 1e-6, `the eye is at the pivot's x and z (${e[0].toFixed(2)}, ${e[2].toFixed(2)})`);
+        ctx.near(e[1], EYE_HEIGHT.drive, 2e-3, `the first frame has the eye ${e[1].toFixed(2)} m up, at the driving height above the ground`);
+        await pending;
+        ctx.eq(f.probe.busy, false, 'and no probe is left in flight');
+      } finally { env.done(); }
+    },
+  },
 ];

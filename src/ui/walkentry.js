@@ -26,7 +26,8 @@
 //     WALL_STEP.drive for Drive, never further back than the eye was; the point is on the view ray, in the open, and the eye is put on the
 //     ground under it (the frame's ground probe finds it first, so the first frame is not as high as the wall was). If the ground found
 //     there is more than WALL_BLOCKED_ABOVE metres above the ground at the foot of the wall (the point is on a roof or inside something),
-//     the step is halved until it is not, down to WALL_STEP_BACK metres along the ray, the old step. Without a probe the old step is used.
+//     the step is halved until it is not, down to WALL_STEP_BACK metres along the ray, the old step. Without a probe the old step is used. The probe
+//     does one request at a time and the frame uses it in Orbit while the eye moves: a request that finds it busy waits for it (and tries once more).
 //     The face is judged by the normal of the triangle patch under three picks (the middle pixel and the pixels NORMAL_PIXELS to the
 //     right and below it); where those picks do not lie on one face (an edge, a different object) the hit is taken as a surface.
 //   - the middle is sky, the answer is stale or late, or the picker is not ready (null in the context): from Orbit the pivot's x and z
@@ -43,6 +44,7 @@ export const WALL_BLOCKED_ABOVE = 3; // metres: ground found this far above the 
 export const WALL_NORMAL_Y = 0.5; // a face whose normal (towards the eye) points up less than this is a wall (steeper than 60 degrees, or an underside)
 export const NORMAL_PIXELS = 2; // the two extra picks for the normal are this many pixels right of, and below, the middle
 export const PICK_TIMEOUT_MS = 1500; // the longest the mode change waits for the picks
+const BUSY_POLL_MS = 4; // how often a busy ground probe is looked at while the mode change waits for it
 const GRAZING = 12; // picks this many pixel footprints apart or less can lie on one face (a face seen at 85 degrees stretches a pixel 11 times)
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -53,6 +55,13 @@ function within(ms, promise, late) {
   let timer = null;
   const wait = new Promise((resolve) => { timer = setTimeout(() => resolve(late), ms); });
   return Promise.race([promise, wait]).finally(() => clearTimeout(timer));
+}
+
+/** Resolves, within `ms`, when the probe has no request in flight; true when it is free. */
+async function notBusy(probe, ms) {
+  const end = performance.now() + ms;
+  while (probe.busy && performance.now() < end) await new Promise((resolve) => setTimeout(resolve, BUSY_POLL_MS));
+  return !probe.busy;
 }
 
 /**
@@ -123,8 +132,20 @@ async function groundUnder(frame, spot, ms) {
   try {
     const probe = await within(ms, frame.ensureProbe(), null);
     if (!probe || !probe.ready || !frame.scene) return null;
-    const r = await within(ms, probe.request(frame.scene, { x: spot.x, z: spot.z, top: spot.y, range: PROBE_RANGE }), null);
-    return r && typeof r.y === 'number' ? r.y : null;
+    const end = performance.now() + ms;
+    // The probe takes one request at a time, and an orbit drag keeps it busy for the frame (the last move's probe is still on its way when Walk is pressed):
+    // wait until it is free, and once more after a request that lost the slot to the frame's own.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!isBroken('walk-entry-probe-busy')) await notBusy(probe, end - performance.now()); // planted break: a busy probe is asked anyway, which throws
+      if (!frame.scene) return null;
+      try {
+        const r = await within(Math.max(0, end - performance.now()), probe.request(frame.scene, { x: spot.x, z: spot.z, top: spot.y, range: PROBE_RANGE }), null);
+        return r && typeof r.y === 'number' ? r.y : null;
+      } catch {
+        if (!probe.busy || isBroken('walk-entry-probe-busy')) return null; // not a lost slot: the probe failed
+      }
+    }
+    return null;
   } catch {
     return null;
   }

@@ -36,7 +36,7 @@ The buttons at the top choose the camera mode; the keys 1 to 4 do the same.
 
 | Mode (key) | What it does |
 |---|---|
-| Orbit (1) | Drag to turn round the view, wheel to move in and out. |
+| Orbit (1) | Drag to turn round the view, wheel to move in and out. The eye stops 0.5 m above the ground under it, so you cannot orbit, zoom or pan under the ground (the pivot may be under it); the Bottom view is the one way to look up from under it. |
 | Walk (2) | 1.4 m/s, eye 1.6 m above the ground. |
 | Drive (3) | 14 m/s, eye 1.2 m above the ground. |
 | Free (4) | Flies along the view direction with no ground. Starts at 14 m/s; the wheel changes the speed. |

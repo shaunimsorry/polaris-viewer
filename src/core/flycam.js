@@ -38,6 +38,25 @@
 // or a jump) the probe starts at the eye. If it finds nothing within PROBE_RANGE below its start,
 // the eye height is kept.
 //
+// The ground in orbit. The eye of an orbit stops MIN_EYE_ABOVE_GROUND (0.5 m) above the ground under it, so a
+// drag, the wheel, a pan, a step, a view key or a frame can never take it under the ground (a free flight can, and
+// walk and drive follow the ground already). It uses the same probe, at the same rate, one in flight, only while
+// the eye moves. The ground found last counts wherever the eye is, until a newer answer replaces it; where no
+// ground is known the move is allowed, and the answer to the next probe lifts an eye that went under (so does an
+// answer that shows the ground rose). Until a ground is found the probe starts at the higher of the eye and the
+// place the orbit began (an eye that went under the ground before the first answer would otherwise probe from
+// underneath it). The probe is not asked for while the eye is more than ORBIT_PROBE_HEIGHT above the top of the file's
+// box (`home`, `setBox`) or above the highest ground found, whichever is higher: up there no surface is within reach
+// below the eye, so an overview costs nothing. Below that line it is asked for however far the eye is above the ground
+// found last (a hilltop orbit above a valley still keeps off the hill), and without a box (a reload says nothing about
+// the new file's) it is always asked for. While no ground has been found, only once for every ORBIT_REPROBE_DISTANCE
+// moved. The pivot is never moved to make room: a drag or a step keeps the pivot, the distance
+// and the yaw and tilts the view (the eye slides round the sphere), the wheel stops on the line to the pivot, a pan
+// keeps the eye from sinking while it slides on (the pivot goes with the eye, as in any pan). A move never lowers
+// an eye that is under the limit already. A pivot below the ground is allowed. Bottom (exactly straight up) is a view
+// the user asked for: it puts the eye under the ground on purpose and neither the clamp nor a later probe answer
+// lifts it; the eye may rise from there, and while it is there the wheel goes both ways.
+//
 // Views and framing (orbit mode). `viewFrom(id)` looks at the pivot from one of the six sides of
 // `VIEWS` in camera.js (front, back, right, left, top, bottom), keeping the pivot and the distance;
 // `frameBox(min, max, aspect)` puts the pivot at the centre of a box and backs the eye off until the
@@ -59,6 +78,9 @@ export const EYE_HEIGHT = Object.freeze({ walk: 1.6, drive: 1.2 }); // metres ab
 export const MAX_STEP_UP = 0.5; // metres: where the probe starts above the ground it last found, at least
 export const STEP_UP_PER_METRE = 0.3; // metres added to that per metre moved since the probe that found the ground
 export const MAX_PROBE_ALLOWANCE = 3; // metres: the most the probe starts above the ground it last found
+export const MIN_EYE_ABOVE_GROUND = 0.5; // metres: the least height of the eye above the ground under it in orbit
+export const ORBIT_PROBE_HEIGHT = 50; // metres: an orbit eye this far above the top of the file (and of the highest ground found) asks no probe
+export const ORBIT_REPROBE_DISTANCE = 10; // metres: with no ground found yet, an orbit eye asks again after moving this far
 export const ORBIT_PIVOT_DISTANCE = 10; // metres ahead of the eye: the pivot of an orbit entered from a fly mode, or after a jump
 export const PROBE_RANGE = 1000; // metres below the probe's start that it can find ground
 export const PROBE_INTERVAL_MS = 100;
@@ -108,9 +130,23 @@ export class FlyCam {
     this.sentEpoch = 0;
     this.easing = false; // the eye height is moving towards its wanted value
     this.nearBase = null; // the near distance before `frameBox` lowered it for a small box, or null
+    this.orbitRef = null; // the eye where an orbit began (from `home`, a mode switch, a jump or a reload): where the first probe may start from until a probe has found ground
+    this.orbitSeen = null; // the eye at the first look of the loop after such a start: what "the eye moved" is measured from until the first probe is asked
+    this.underOk = false; // the eye is under the ground because the user asked for the Bottom view: no probe answer lifts it
+    this.boxMinY = null; // the lowest point of the file's box (from `home` or `setBox`), or null
+    this.boxMaxY = null; // the highest point of it: the line above which an orbit eye is "high above the scene"
+    this.boxFresh = false; // `home` just set the box: the `_forgetGround` that follows it (the frame's) must not take it away
+    this.groundTop = null; // the highest ground a probe found since the ground was last forgotten
   }
 
-  get followsGround() { return this.mode === 'walk' || this.mode === 'drive'; }
+  /** Walk and drive ease the eye to a height above the ground. */
+  get easesToGround() { return this.mode === 'walk' || this.mode === 'drive'; }
+
+  /**
+   * The frame asks this camera for ground probes (and makes the probe): walk and drive to follow the ground, orbit to
+   * keep the eye above it. Free flight has no ground.
+   */
+  get followsGround() { return this.mode !== 'free'; }
 
   /** The speed of the mode without the modifier, in m/s; 0 in orbit mode. */
   baseSpeed() {
@@ -122,7 +158,7 @@ export class FlyCam {
 
   /** Height of the eye above the ground the probe found, or null (not walking or driving, or no ground known). */
   eyeAboveGround() {
-    return this.followsGround && this.ground !== null ? this.camera.eye[1] - this.ground : null;
+    return this.easesToGround && this.ground !== null ? this.camera.eye[1] - this.ground : null;
   }
 
   /**
@@ -146,12 +182,20 @@ export class FlyCam {
       this.pivot = [e[0] + f[0] * this.orbitDistance, e[1] + f[1] * this.orbitDistance, e[2] + f[2] * this.orbitDistance];
     }
     if (isBroken('flycam-mode-switch-jumps') && mode !== 'orbit') this.camera.setPose({ pitch: 0 }); // planted break: the view direction is reset
+    this.underOk = false;
+    this.orbitRef = mode === 'orbit' ? this.camera.eye.slice() : null; // an orbit begins here
+    this.orbitSeen = null;
     if (this.followsGround) {
-      if (was !== 'walk' && was !== 'drive') { this.ground = null; this.groundAt = null; } // from orbit or free: nothing is known about the ground under the eye
-      this.probeNeeded = true;
-    } else {
+      if (was !== 'walk' && was !== 'drive') { this.ground = null; this.groundAt = null; this.groundTop = null; } // from orbit or free: nothing is known about the ground under the eye
+      this.probeNeeded = mode !== 'orbit'; // an orbit asks when the eye moves
+      if (mode === 'orbit') { this.easing = false; this.probeAt = null; } // the eye of an orbit is not eased; the probes of another mode say nothing about where it moves from
+    } else if (!isBroken('free-mode-clamped')) { // planted break: free flight keeps the ground it came with and stays above it
       this.ground = null;
       this.groundAt = null;
+      this.groundTop = null;
+      this.probeNeeded = false;
+      this.easing = false;
+    } else {
       this.probeNeeded = false;
       this.easing = false;
     }
@@ -166,8 +210,21 @@ export class FlyCam {
     this.orbitDistance = s.distance;
     this.mode = 'orbit';
     this.nearBase = null; // the start view set its own near distance
-    this._forgetGround();
+    this._resetGround();
+    this.setBox(view.box);
     return s.kind;
+  }
+
+  /**
+   * The box of the open file ({ min, max }, [x, y, z]), or null: its top is the line above which an orbit eye asks for no
+   * probe. `home` sets it. A file that is opened again in place (a reload) does not: the next `_forgetGround` that no `home`
+   * went before takes the old box away, and without a box the orbit probe is always asked for.
+   */
+  setBox(box) {
+    const ok = box && box.min && box.max && Number.isFinite(box.min[1]) && Number.isFinite(box.max[1]);
+    this.boxMinY = ok ? box.min[1] : null;
+    this.boxMaxY = ok ? box.max[1] : null;
+    this.boxFresh = !!ok;
   }
 
   /** A cut to a camera record of the file (`fileCameras`), keeping the mode. */
@@ -181,18 +238,31 @@ export class FlyCam {
     const e = record.eye;
     const d = ORBIT_PIVOT_DISTANCE;
     this.pivot = [e[0] + (f[0] / l) * d, e[1] + (f[1] / l) * d, e[2] + (f[2] / l) * d];
-    this._forgetGround();
+    this._resetGround();
   }
 
-  /** The ground below the old place says nothing about the new one: probe again. */
+  /**
+   * The ground below the old place says nothing about the new one: probe again. The frame calls this when a file was opened
+   * (after `home` for a new file, alone for a reload): a box that was not just given by `home` belongs to the old file.
+   */
   _forgetGround() {
+    this._resetGround();
+    if (this.boxFresh) this.boxFresh = false;
+    else if (!isBroken('orbit-box-kept-on-reload')) { this.boxMinY = null; this.boxMaxY = null; } // planted break: a reload keeps the box of the old file
+  }
+
+  _resetGround() {
     this.epoch++;
     this.ground = null;
     this.groundAt = null;
+    this.groundTop = null;
     this.groundFound = null;
     this.easing = false;
     this.probeAt = null;
-    this.probeNeeded = this.followsGround;
+    this.underOk = false;
+    this.orbitRef = this.camera.eye.slice(); // where an orbit begins
+    this.orbitSeen = null;
+    this.probeNeeded = this.easesToGround;
   }
 
   /**
@@ -209,7 +279,97 @@ export class FlyCam {
   /** Orbit mode: turn the eye round the pivot. Radians. */
   orbit(dAzimuth, dElevation) {
     if (this.mode !== 'orbit') return;
+    const prevY = this.camera.eye[1];
     this.camera.orbitAround(this.pivot, dAzimuth, dElevation);
+    this._keepAboveOnSphere(prevY);
+  }
+
+  // ---------------------------------------------------------------- the eye above the ground (orbit)
+
+  /**
+   * The lowest height the eye may have at `eye` in orbit: the ground found last plus MIN_EYE_ABOVE_GROUND, wherever the eye is
+   * (a newer answer replaces it); null while no ground is known (and in the other modes).
+   */
+  _floorAt(eye) {
+    if (this.mode !== 'orbit' || this.ground === null || this.groundAt === null || isBroken('orbit-ignores-ground')) return null; // planted break: the ground is not looked at
+    // planted break: the ground found last counts only within 5 m (horizontally) of where it was found
+    if (isBroken('orbit-ground-radius') && Math.hypot(eye[0] - this.groundAt[0], eye[2] - this.groundAt[1]) > 5) return null;
+    return this.ground + MIN_EYE_ABOVE_GROUND;
+  }
+
+  /**
+   * The height an eye at `eye` may not go below after a move from the height `prevY`, or null when there is no limit: the floor,
+   * but an eye that was under it already is not made to go lower (it may rise).
+   */
+  _limitAt(eye, prevY) {
+    const floor = this._floorAt(eye);
+    if (floor === null) return null;
+    if (eye[1] >= floor) this.underOk = false; // out of the hole the Bottom view put it in
+    return Math.min(floor, prevY);
+  }
+
+  /**
+   * After a move of the eye round the pivot: when the eye is under its limit, tilt the view about the pivot (the pivot, the
+   * distance and the yaw stay) until the eye is at the limit. Out of reach for a pivot so far under the ground that the
+   * whole sphere is under the limit: then the move stands.
+   */
+  _keepAboveOnSphere(prevY = Infinity) {
+    const cam = this.camera;
+    const e = cam.eye;
+    const limit = this._limitAt(e, prevY);
+    if (limit === null || e[1] >= limit) return;
+    const p = this.pivot;
+    const d = Math.hypot(e[0] - p[0], e[1] - p[1], e[2] - p[2]);
+    const s = (p[1] - limit) / d; // the sine of the pitch that puts the eye at the limit: the eye is at p.y - sin(pitch) * d
+    if (!(d > 0) || !(s > -1) || s >= 1) return;
+    cam.placeAround(p, d, cam.yaw, Math.asin(s));
+  }
+
+  /**
+   * `_keepAboveOnSphere` for a cut (a view, a step, a frame) that lands on a view: exactly straight up (Bottom) is a view the user
+   * asked for and may put the eye under the ground; nothing lifts it afterwards either.
+   */
+  _keepAboveAfterCut(prevY = Infinity) {
+    if (isBroken('orbit-cuts-ignore-ground')) return; // planted break: views, steps and frames ignore the ground
+    if (this.camera.pitch >= POLE_PITCH && !isBroken('orbit-bottom-view-clamped')) { this.underOk = true; return; } // planted break: Bottom is clamped like the rest
+    this.underOk = false;
+    this._keepAboveOnSphere(prevY);
+  }
+
+  /** After the wheel: when the eye is under its limit, stop on the line to the pivot where it reaches the limit. */
+  _keepAboveOnLine(prevY) {
+    const cam = this.camera;
+    const e = cam.eye;
+    if (this.underOk && !isBroken('orbit-bottom-wheel-blocked')) { // the Bottom view put the eye under the ground: the wheel goes both ways (planted break: it never goes lower than it was)
+      const floor = this._floorAt(e);
+      if (floor === null || e[1] >= floor) this.underOk = false; // back above the ground (or none known): the clamp holds again
+      return;
+    }
+    const limit = this._limitAt(e, prevY);
+    if (limit === null || e[1] >= limit) return;
+    const p = this.pivot;
+    if (isBroken('orbit-clamp-moves-pivot')) { // planted break: the pivot is lifted along with the eye
+      this.pivot = [p[0], p[1] + (limit - e[1]), p[2]];
+      cam.eye = [e[0], limit, e[2]];
+      cam.touch();
+      return;
+    }
+    const f = cam.forward;
+    if (Math.abs(f[1]) < 1e-9) return;
+    const nd = (p[1] - limit) / f[1]; // the eye is at p.y - f.y * nd
+    if (!(nd > 0)) return;
+    const d = Math.max(cam.near * 2, nd);
+    cam.eye = [p[0] - f[0] * d, p[1] - f[1] * d, p[2] - f[2] * d];
+    cam.touch();
+  }
+
+  /**
+   * A probe answer gave the ground under an orbit eye: an eye under it (it moved before the ground was known there, or the
+   * ground rose) is lifted by the same tilt about the pivot, unless the user asked for the Bottom view.
+   */
+  _liftAfterAnswer() {
+    if (this.underOk || isBroken('orbit-late-answer-ignored')) return; // planted break: a late answer changes nothing
+    this._keepAboveOnSphere();
   }
 
   // ---------------------------------------------------------------- views, framing, pan, steps
@@ -245,6 +405,7 @@ export class FlyCam {
     this._enterOrbit();
     const d = this._pivotDistance();
     this.camera.placeAround(this.pivot, d, yaw, pitch);
+    this._keepAboveAfterCut();
     this.orbitDistance = d;
   }
 
@@ -292,6 +453,7 @@ export class FlyCam {
     }
     this.pivot = centre;
     cam.placeAround(centre, d, cam.yaw, cam.pitch);
+    this._keepAboveAfterCut();
     this.orbitDistance = d;
     return true;
   }
@@ -310,6 +472,8 @@ export class FlyCam {
     const u = cam.up;
     const m = [0, 1, 2].map((c) => (r[c] * right + u[c] * up) * h);
     const e = cam.eye;
+    const limit = this._limitAt([e[0] + m[0], e[1] + m[1], e[2] + m[2]], e[1]);
+    if (limit !== null && e[1] + m[1] < limit && !isBroken('orbit-pan-ignores-ground')) m[1] = limit - e[1]; // planted break: a pan sinks under the ground; the eye and the pivot slide on without sinking
     cam.eye = [e[0] + m[0], e[1] + m[1], e[2] + m[2]];
     if (!isBroken('pan-moves-eye-only')) this.pivot = [this.pivot[0] + m[0], this.pivot[1] + m[1], this.pivot[2] + m[2]]; // planted break: the pivot stays behind
     cam.touch();
@@ -324,12 +488,14 @@ export class FlyCam {
   orbitStep(turns, lifts = 0) {
     this._enterOrbit();
     const cam = this.camera;
+    const prevY = cam.eye[1];
     const d = this._pivotDistance() * (isBroken('orbit-step-distance-drifts') ? 1.01 : 1); // planted break: each step moves away a little
     const yaw = cam.yaw + turns * ORBIT_STEP * (isBroken('orbit-step-turn-sign') ? -1 : 1); // planted break: the turn goes the other way
     let pitch = cam.pitch - lifts * ORBIT_STEP;
     const limit = isBroken('orbit-step-stops-at-89') ? MAX_PITCH : POLE_PITCH; // planted break: the lifts stop at the user's limit
     if (Math.abs(pitch) >= limit - 1e-9) pitch = Math.sign(pitch) * limit;
     cam.placeAround(this.pivot, d, yaw, pitch);
+    this._keepAboveAfterCut(prevY);
     this.orbitDistance = d;
   }
 
@@ -337,7 +503,9 @@ export class FlyCam {
   wheel(deltaY) {
     if (this.mode === 'orbit') {
       const f = Math.exp(deltaY * 0.001);
+      const prevY = this.camera.eye[1];
       this.camera.dolly(this.pivot, f);
+      this._keepAboveOnLine(prevY);
       const e = this.camera.eye;
       this.orbitDistance = Math.hypot(e[0] - this.pivot[0], e[1] - this.pivot[1], e[2] - this.pivot[2]);
     } else if (this.mode === 'free' && !isBroken('flycam-wheel-ignored')) {
@@ -389,7 +557,11 @@ export class FlyCam {
       }
     }
 
-    if (this.followsGround && this.ground !== null) {
+    if (free && this.ground !== null && isBroken('free-mode-clamped') && cam.eye[1] < this.ground + MIN_EYE_ABOVE_GROUND) { // planted break: free flight stays above the ground
+      cam.eye = [cam.eye[0], this.ground + MIN_EYE_ABOVE_GROUND, cam.eye[2]];
+      changed = true;
+    }
+    if (this.easesToGround && this.ground !== null) {
       const want = this.ground + EYE_HEIGHT[this.mode];
       const dy = want - cam.eye[1];
       if (Math.abs(dy) < SETTLED) {
@@ -409,12 +581,44 @@ export class FlyCam {
 
   // ---------------------------------------------------------------- the ground probe
 
-  /** Whether a probe is wanted at all: walking or driving, and the eye moved since the last one (or one is owed). */
+  /**
+   * Whether a probe is wanted at all: walking, driving or orbiting, and the eye moved since the last one (or one is owed).
+   * In orbit, not while the eye is more than ORBIT_PROBE_HEIGHT above the top of the file's box or of the highest ground found,
+   * whichever is higher; and while no ground has been found (a file in the sky, or the eye beside it) only after the eye moved
+   * ORBIT_REPROBE_DISTANCE since the last probe.
+   */
   probeWanted() {
     if (!this.followsGround) return false;
+    if (this.mode === 'orbit') return this._orbitProbeWanted();
     if (this.probeNeeded || this.probeAt === null) return true;
     const e = this.camera.eye;
     return Math.hypot(e[0] - this.probeAt[0], e[2] - this.probeAt[1]) > 0.01;
+  }
+
+  /** Whether the orbit eye is so high above the scene that no surface can be within a probe's reach below it. */
+  _orbitEyeHigh() {
+    const y = this.camera.eye[1];
+    if (isBroken('orbit-skip-uses-floor')) { // planted break: "high" is measured from the lowest point of the file (or the ground found last), so a file with a deep valley or foundation is never probed
+      const base = this.ground !== null ? this.ground : this.boxMinY;
+      return base !== null && y >= base + ORBIT_PROBE_HEIGHT;
+    }
+    if (this.boxMaxY === null) return false; // the top of the file is not known: ask
+    const top = this.groundTop !== null ? Math.max(this.boxMaxY, this.groundTop) : this.boxMaxY;
+    return y > top + ORBIT_PROBE_HEIGHT;
+  }
+
+  _orbitProbeWanted() {
+    const e = this.camera.eye;
+    const known = this.ground !== null;
+    if (this._orbitEyeHigh() && !isBroken('orbit-probes-when-high')) return false; // planted break: an overview asks as often as a close view
+    if (isBroken('orbit-idle-probes')) return true; // planted break: probes go on with the eye standing still
+    if (this.orbitSeen === null) this.orbitSeen = e.slice(); // the first look after a start, a switch or a jump: where the eye is now
+    if (this.probeAt === null) { // none asked since then: any move asks, and with no ground known a move straight up or down counts too
+      const r = this.orbitSeen;
+      return (known ? Math.hypot(e[0] - r[0], e[2] - r[2]) : Math.hypot(e[0] - r[0], e[1] - r[1], e[2] - r[2])) > 0.01;
+    }
+    const moved = Math.hypot(e[0] - this.probeAt[0], e[2] - this.probeAt[1]);
+    return moved > (known || isBroken('orbit-empty-probes-always') ? 0.01 : ORBIT_REPROBE_DISTANCE); // planted break: with no ground found, the same rate as with one
   }
 
   /** The frame loop has something to do even if the camera is not moving: a probe is owed, or the height is easing. */
@@ -431,7 +635,12 @@ export class FlyCam {
     if (this.inFlight || !this.probeWanted()) return null;
     if (nowMs - this.lastProbeMs < PROBE_INTERVAL_MS && !isBroken('probe-interval-ignored')) return null;
     const e = this.camera.eye;
-    const top = this.ground !== null ? this.ground + this.stepUpAllowance(e) : e[1];
+    let top = this.ground !== null ? this.ground + this.stepUpAllowance(e) : e[1];
+    if (this.mode === 'orbit') {
+      top = Math.max(top, e[1]); // an orbit eye is often far above its ground, and the ground may have risen: look from the eye
+      // no ground found yet: the eye may be under it already (a first move went down before any answer), so start from where the orbit began too
+      if (this.ground === null && this.orbitRef !== null && !isBroken('orbit-probe-from-eye')) top = Math.max(top, this.orbitRef[1]); // planted break: the probe starts at the eye, from under the ground
+    }
     return { x: e[0], z: e[2], top: isBroken('probe-start-too-high') ? top + 20 : top, range: PROBE_RANGE };
   }
 
@@ -460,7 +669,12 @@ export class FlyCam {
     if (!(stale && isBroken('probe-inflight-never-cleared'))) this.inFlight = false; // planted break: a stale answer leaves the probe marked as in flight
     if (stale) return;
     this.groundFound = y !== null;
-    if (y !== null && this.followsGround) { this.ground = y; this.groundAt = this.probeAt; }
+    if (y !== null && this.followsGround) {
+      this.ground = y;
+      this.groundAt = this.probeAt;
+      this.groundTop = this.groundTop === null ? y : Math.max(this.groundTop, y);
+      if (this.mode === 'orbit') this._liftAfterAnswer();
+    }
     else if (y === null && this.followsGround && isBroken('probe-none-taken-as-zero')) this.ground = 0; // planted break: no ground is taken for ground at height 0
   }
 }
