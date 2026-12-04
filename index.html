@@ -36,6 +36,12 @@ limitations under the License.
   #message h2 { margin: 0 0 8px; font-size: 16px; }
   #message p { margin: 6px 0; }
   #warn { position: fixed; left: 10px; bottom: 10px; white-space: pre-line; max-width: min(720px, 94vw); background: var(--panel); border: 1px solid var(--warn); color: var(--warn); border-radius: 6px; padding: 5px 11px; display: none; }
+  #watch { color: var(--dim); background: var(--panel); border: 1px solid var(--line); padding: 5px 11px; border-radius: 6px; max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #watch[data-kind="busy"] { border-color: #6aa7ff; color: var(--text); }
+  #watch[data-kind="ok"] { color: var(--text); }
+  #watch[data-kind="bad"] { border-color: var(--bad); color: var(--bad); }
+  #reloadMsg { position: fixed; left: 50%; top: 52px; transform: translateX(-50%); max-width: min(640px, 90vw); background: var(--panel); border: 1px solid var(--bad); border-radius: 8px; padding: 8px 14px; display: none; cursor: pointer; }
+  #reloadMsg b { color: var(--bad); }
   .modes { display: inline-flex; gap: 0; }
   .modes .btn { border-radius: 0; margin-left: -1px; }
   .modes .btn:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
@@ -63,8 +69,9 @@ limitations under the License.
 <body>
 <canvas id="canvas"></canvas>
 <div id="bar">
-  <label class="btn" for="file">Open GLB</label>
+  <button class="btn" id="openBtn" type="button" title="Open a GLB file. A file opened this way is watched: when you save it again, the new version appears at once.">Open GLB</button>
   <input id="file" type="file" accept=".glb,model/gltf-binary" hidden>
+  <button class="btn" id="reopen" type="button" hidden title="Open the file you had open last time, and watch it again. The browser may ask you once to allow reading it."></button>
   <button class="btn" id="home" type="button" title="Back to the start view (Home or H)">Home</button>
   <span class="modes" role="group" aria-label="Camera mode">
     <button class="btn" data-mode="orbit" type="button" aria-pressed="true" title="Drag to turn round the view, wheel to move in and out (key 1)">Orbit</button>
@@ -73,6 +80,8 @@ limitations under the License.
     <button class="btn" data-mode="free" type="button" aria-pressed="false" title="Fly along the view direction, no ground (key 4)">Free</button>
   </span>
   <select class="btn" id="cameras" title="Cut to a camera of the file" disabled><option value="">No cameras in the file</option></select>
+  <span id="watch" role="status" hidden></span>
+  <button class="btn" id="pauseBtn" type="button" aria-pressed="false" title="Stop looking for changes of the file; a change made meanwhile is loaded when you resume" hidden>Pause watching</button>
   <button class="btn" id="helpBtn" type="button" aria-pressed="false">Help</button>
   <button class="btn" id="phasesBtn" type="button" aria-pressed="false">Load times</button>
   <button class="btn" id="timerBtn" type="button" aria-pressed="false">Frame timer</button>
@@ -81,6 +90,7 @@ limitations under the License.
   <span id="title">No file open. Choose a GLB or drop one here.</span>
 </div>
 <div id="message"></div>
+<div id="reloadMsg" role="alert" title="Click to hide"></div>
 <div id="warn"></div>
 <div id="help">
   <h3>Moving through the scene</h3>
@@ -89,6 +99,8 @@ limitations under the License.
   <p>W A S D or the arrow keys move (forward, left, back, right). In Free mode E goes up and Q down, and the wheel changes the speed. Hold Shift for ten times faster.</p>
   <p>Walk is 1.4 m/s with the eye 1.6 m above the ground; Drive is 14 m/s with the eye 1.2 m above it; Free starts at 14 m/s and has no ground. Walk and Drive follow the ground under you and glide over steps.</p>
   <p>Home (button, Home key or H) returns to the start view. The list of cameras cuts to a camera of the file.</p>
+  <h3>Watching the file</h3>
+  <p>A file opened with Open GLB (or dropped on the page) in Chrome or Edge is watched: when you save it again, the new version replaces the old one within a fraction of a second, and the camera stays where it is. A file that is still being written is waited for, and one that fails to load leaves the picture as it was. The chip next to the buttons says what is happening, and the button beside it pauses the watching.</p>
   <p class="warn">There is no collision with walls yet: you can walk and fly through them.</p>
 </div>
 <div id="phases"></div>

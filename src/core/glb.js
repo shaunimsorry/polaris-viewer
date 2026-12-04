@@ -76,6 +76,8 @@ const dv = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLen
 /**
  * Read a GLB from a byte source (see `asSource`).
  * @param {{ size: number, read: Function } | ArrayBuffer | ArrayBufferView} input
+ * @param {{ onBin?: (range: { offset: number, length: number }, source: object) => void }} [opts] `onBin` is called as soon as
+ *   the chunk table says where the BIN chunk is, before the JSON is read
  * @returns {Promise<{
  *   source: object, version: number, length: number,
  *   chunks: { type: number, offset: number, length: number }[],
@@ -84,7 +86,7 @@ const dv = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLen
  *   phases: { readMs: number, decodeMs: number, parseMs: number } }>}
  *   Chunk offsets point at the chunk data, not at its 8-byte header.
  */
-export async function readGlb(input) {
+export async function readGlb(input, opts = {}) {
   const t0 = performance.now();
   const source = asSource(input);
   const size = source.size;
@@ -163,6 +165,7 @@ export async function readGlb(input) {
     if (isBroken('glb-unknown-chunk-fatal')) throw new GlbError('chunks', `unknown chunk ${chunkName(c.type)}`);
   }
   if (isBroken('glb-reads-bin') && bin) await source.read(bin.offset, bin.length); // planted break: copy the BIN
+  if (opts.onBin && bin) opts.onBin(bin, source); // the caller may start reading the BIN now, while the JSON is read and parsed
 
   // ---- JSON: bytes -> string -> object
   const jsonBytes = await source.read(first.offset, first.length);

@@ -25,8 +25,12 @@ Windows only. Python standard library only. Always run it isolated:
 `serve` is for the owner: it serves index.html, stats.html and src/ of the repository on
 127.0.0.1 (port 8080, else the next few, else a random one), maps --file to the one URL
 /file, opens Chrome, else Edge, else the default browser on the viewer (--browser overrides)
-and runs until Ctrl-C. The browser is opened through the standard library, outside any job,
-so it outlives the server; the helper starts no other process and ends none.
+and runs until Ctrl-C. For that file it also answers /file-stat (size and time) and /events
+(Server-Sent Events: the file is looked at every 100 ms and a message is pushed when it changes;
+tools/ssecheck.py checks both). /file carries a strong ETag and honours If-Range, is opened so that an editor
+can still save over it (rename onto it) while it is read, and every request must name 127.0.0.1 or localhost
+with this server's port in its Host header. The browser is opened through the standard library, outside any
+job, so it outlives the server; the helper starts no other process and ends none.
 
 `test` checks the code under src/core/ for browser services, serves the allow-listed
 folders of the repository (src/, tests/) on 127.0.0.1 (random port), starts Chrome
@@ -1124,13 +1128,317 @@ def serve_policy():
     return (ALLOW_DIRS, ()) if off('serve-dirs') else (SERVE_DIRS, SERVE_FILES)
 
 
+SSE_BREAK_VAR = 'POLARIS_SSE_BREAK'  # tools/ssecheck.py plants one defect at a time through this variable
+
+
+def _sse_break(name):
+    return os.environ.get(SSE_BREAK_VAR, '') == name
+
+
+class FileWatch:
+    """Looks at one file's size and modification time every `interval` seconds, in a thread of its own, and wakes
+    the clients waiting in `wait()` when either changes. A file that cannot be read for a moment (a rename is in
+    progress) is not a change. Times are kept as integer microseconds so that a script can compare them exactly."""
+
+    def __init__(self, path, interval=0.1):
+        self.path = path
+        self.interval = interval
+        self.cond = threading.Condition()
+        self.closed = False
+        self.version = 0
+        self.size = 0
+        self.mtime_us = 0
+        self.seen_at = 0.0  # wall clock (ms) when the change was seen
+        self.prev_at = 0.0  # wall clock (ms) of the last look that still saw the old file
+        self._key = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _stat(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return st.st_size, st.st_mtime_ns
+
+    def start(self):
+        first = self._stat()
+        if first is not None:
+            self._key = first
+            self.size, self.mtime_us = first[0], first[1] // 1000
+        self.prev_at = time.time() * 1000
+        self._thread.start()
+
+    def stop(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    def _run(self):
+        while True:
+            with self.cond:
+                if self.closed:
+                    return
+            now = self._stat()
+            stamp = time.time() * 1000
+            with self.cond:
+                if now is not None and (now != self._key or _sse_break('push-unchanged')) and not _sse_break('no-push'):
+                    self._key = now
+                    self.size, self.mtime_us = now[0], now[1] // 1000
+                    self.version += 1
+                    self.seen_at = stamp
+                    self.cond.notify_all()
+                elif now is not None:
+                    self.prev_at = stamp
+                if self.closed:
+                    return
+                self.cond.wait(self.interval)
+
+    def snapshot(self):
+        with self.cond:
+            return {'size': self.size, 'mtimeUs': self.mtime_us, 'version': self.version,
+                    'seenAt': self.seen_at, 'prevAt': self.prev_at}
+
+    def wait(self, version, timeout):
+        """Block until the version differs from `version`, the watch is closed or `timeout` seconds pass; return a snapshot."""
+        with self.cond:
+            if self.version == version and not self.closed:
+                self.cond.wait(timeout)
+        return self.snapshot()
+
+
+_FILE_SHARE_ALL = 7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+
+
+def _open_shared(path):
+    """Open `path` for reading with read, write and delete sharing, so that nobody is kept from writing, renaming or deleting it.
+
+    Python's own open() on Windows does not allow the delete share, so a rename of the file, or a replace by
+    ReplaceFile, failed while it was open. CreateFileW with all three shares does not, and msvcrt turns the
+    handle into a file object. Raises OSError when the file cannot be opened.
+
+    Sharing is not enough for a save that renames a temporary file onto this one with MoveFileEx
+    (Python's os.replace, and most tools): Windows refuses that while *any* handle to the file is open. So the
+    served file is never held open between reads: see `_live_file`.
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                              wintypes.DWORD, ctypes.c_void_p]
+    handle = k.CreateFileW(path, 0x80000000, _FILE_SHARE_ALL, None, 3, 0x80, None)  # GENERIC_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    except OSError:
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.CloseHandle(handle)
+        raise
+    return os.fdopen(fd, 'rb')
+
+
+_PIECE_BYTES = 4 << 20  # the served file is read, and sent, in pieces of this size
+
+
+def _version(path):
+    """(size, modification time in ns) of the file as it is now, from an fstat of the file opened for the purpose."""
+    with _open_shared(path) as f:
+        st = os.fstat(f.fileno())
+    return st.st_size, st.st_mtime_ns
+
+
+def _read_piece(path, key, offset, n):
+    """`n` bytes of the file at `offset`, if the file is still the version `key` (see `_version`); else None. The file is open only while this runs."""
+    with _open_shared(path) as f:
+        st = os.fstat(f.fileno())
+        if (st.st_size, st.st_mtime_ns) != key and not _sse_break('helper-piece-unchecked'):  # planted defect: a piece of any version is sent
+            return None
+        f.seek(offset)
+        data = f.read(n)
+    return data if len(data) == n else None
+
+
+def _byte_range(header, size):
+    """(start, end) of a `Range: bytes=...` header over a file of `size` bytes, None for no range, or False when it cannot be satisfied."""
+    if not header or not header.startswith('bytes=') or ',' in header:
+        return None
+    lo, _, hi = header[6:].partition('-')
+    start, end = 0, size - 1
+    try:
+        if lo == '':  # suffix range: the last N bytes
+            start = max(0, size - int(hi))
+        else:
+            start = int(lo)
+            end = min(size - 1, int(hi)) if hi else size - 1
+    except ValueError:
+        return False
+    return False if start > end or start >= size else (start, end)
+
+
+def _viewer_handler(base, watch, file_path):
+    """The static handler plus the routes of a watched file.
+
+    /file-stat: the size and time of the file as it is now (a look at the disk, not the watch thread's last one).
+    /events: Server-Sent Events.
+    /file: the file, with a strong ETag made from the size and modification time of the file as it is opened
+    (an fstat of the open handle), and If-Range honoured: a range read that names another version than the file
+    now has gets the whole new file with its new ETag, never bytes of two versions under one answer.
+    Every request must name this server in its Host header (127.0.0.1 or localhost, with the port), so a page
+    on another site that makes the browser reach this address under its own name is refused.
+    """
+
+    class Viewer(base):
+        def _host_ok(self):
+            if _sse_break('helper-host-unchecked'):
+                return True
+            host = (self.headers.get('Host') or '').strip().lower()
+            port = self.server.server_address[1]
+            return host in (f'127.0.0.1:{port}', f'localhost:{port}')
+
+        def _refuse_host(self, send_body=True):
+            self._send(403, b'refused host', send_body=send_body)
+            self.close_connection = True
+
+        def do_HEAD(self):
+            if not self._host_ok():
+                return self._refuse_host(False)
+            if urllib.parse.urlsplit(self.path).path == '/file':
+                return self._live_file(False)
+            return super().do_HEAD()
+
+        def do_POST(self):
+            if not self._host_ok():
+                return self._refuse_host()
+            return super().do_POST()
+
+        def do_GET(self):
+            if not self._host_ok():
+                return self._refuse_host()
+            path = urllib.parse.urlsplit(self.path).path
+            if path == '/file-stat':
+                if _sse_break('helper-stat-snapshot'):
+                    snap = watch.snapshot()
+                    size, mtime_us = snap['size'], snap['mtimeUs']
+                else:
+                    try:
+                        st = os.stat(file_path)
+                    except OSError:
+                        return self._send(404, b'not found')
+                    size, mtime_us = st.st_size, st.st_mtime_ns // 1000
+                if _sse_break('stat-frozen'):
+                    size, mtime_us = 0, 0
+                body = json.dumps({'size': size, 'mtimeUs': mtime_us}).encode('utf-8')
+                return self._send(200, body, 'application/json')
+            if path == '/events':
+                return self._events()
+            if path == '/file':
+                return self._live_file(True)
+            return super().do_GET()
+
+        def _live_file(self, send_body):
+            held = None
+            try:
+                if _sse_break('helper-open-blocks-rename'):
+                    held = open(file_path, 'rb')  # planted defect: the file stays open, without the delete share, for the whole answer
+                key = _version(file_path)
+            except FileNotFoundError:
+                return self._send(404, b'not found', send_body=send_body)
+            except OSError:
+                return self._send(503, b'the file is busy', send_body=send_body)
+            try:
+                size = key[0]
+                etag = f'"{size:x}-{key[1]:x}"'
+                ctype = MIME.get(os.path.splitext(file_path)[1].lower(), 'application/octet-stream')
+                span = _byte_range(self.headers.get('Range'), size)
+                if span is False:
+                    return self._send(416, b'', extra=[('Content-Range', f'bytes */{size}'), ('ETag', etag)], send_body=send_body)
+                validator = self.headers.get('If-Range')
+                if span is not None and validator is not None and validator.strip() != etag and not _sse_break('helper-range-ignores-if-range'):
+                    span = None  # the file is not the version the reader began with: the whole of it, with its own ETag
+                start, end = span if span is not None else (0, size - 1)
+                code = 200 if span is None else 206
+                extra = [('Accept-Ranges', 'bytes'), ('ETag', etag)]
+                if code == 206:
+                    extra.append(('Content-Range', f'bytes {start}-{end}/{size}'))
+                length = end - start + 1
+                self.send_response(code)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(length))
+                self.send_header('Cache-Control', 'no-store')
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.end_headers()
+                if not send_body:
+                    return
+                # no socket timeout: a slow reader must not cut a big file short. The file is opened for each
+                # piece and closed before the piece is sent, so a save that renames a file onto it finds it free
+                # while the reader is slow, and a piece of another version is never sent under this ETag.
+                at = start
+                while at <= end:
+                    piece = _read_piece(file_path, key, at, min(end - at + 1, _PIECE_BYTES))
+                    if not piece:
+                        self.close_connection = True  # the file changed: the answer ends short, and the reader reads again
+                        return
+                    self.wfile.write(piece)
+                    at += len(piece)
+            finally:
+                if held is not None:
+                    held.close()
+
+        def _events(self):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+            snap = watch.snapshot()
+            try:
+                self.wfile.write(b'retry: 1000\n\n')
+                self.wfile.write(('event: hello\ndata: ' + json.dumps({'size': snap['size'], 'mtimeUs': snap['mtimeUs']}) + '\n\n').encode('utf-8'))
+                version = snap['version']
+                while True:
+                    snap = watch.wait(version, 15.0)
+                    if watch.closed:
+                        return
+                    if snap['version'] != version:
+                        version = snap['version']
+                        data = {'size': snap['size'], 'mtimeUs': snap['mtimeUs'], 'seenAt': snap['seenAt'], 'prevAt': snap['prevAt']}
+                        self.wfile.write(('event: change\ndata: ' + json.dumps(data) + '\n\n').encode('utf-8'))
+                    else:
+                        self.wfile.write(b': ping\n\n')  # keeps the connection alive and finds a client that has gone
+            except OSError:
+                return  # the page went away
+
+    return Viewer
+
+
+class _ViewerServer(_Server):
+    watch = None
+
+    def server_close(self):
+        if self.watch is not None:
+            self.watch.stop()
+        super().server_close()
+
+
 def start_serve(root, file_path=None, port=0):
-    """The owner's server: index.html at `/`, `file_path` at `/file`. Returns (server, port)."""
+    """The owner's server: index.html at `/`, `file_path` at `/file`, and, for that file, `/file-stat` and `/events`
+    (the file is looked at every 100 ms and a message is pushed when it changes). Returns (server, port)."""
     dirs, files = serve_policy()
     file_map = {'/': os.path.join(str(root), 'index.html')}
-    if file_path:
-        file_map['/file'] = file_path
-    return serve_root(str(root), file_map=file_map, allow_dirs=dirs, allow_files=files, port=port)
+    if not file_path:
+        return serve_root(str(root), file_map=file_map, allow_dirs=dirs, allow_files=files, port=port)
+    file_map['/file'] = file_path
+    watch = FileWatch(file_path)
+    handler = _viewer_handler(_make_handler(str(root), {}, {}, dict(file_map), tuple(dirs), tuple(files)), watch, file_path)
+    server = _ViewerServer(('127.0.0.1', port), handler)
+    server.watch = watch
+    watch.start()
+    threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+    return server, server.server_address[1]
 
 
 def start_serve_fallback(start, port=DEFAULT_PORT, tries=PORT_TRIES):

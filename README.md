@@ -17,6 +17,19 @@ Options (give them to `start-polaris.cmd` after the name, or to `tools/helper.py
 
 Opening `index.html` straight from a folder does not work, because browsers do not let a page loaded from a file load its own modules. The page tells you so and points to `start-polaris.cmd`.
 
+## Automatic reload
+
+Save the GLB again in the tool that made it and the new picture appears within about half a second, with the camera, the mode and the panels where they were.
+
+- A file opened with the **Open GLB** button (the picker that gives the page a file handle, in Chrome or Edge), dropped on the page, or reopened with the **Reopen** button after a page reload, is watched. So is a file given to `start-polaris.cmd`: the small server looks at it every 0.1 s and tells the page when it changes. A file opened any other way (an old browser, a plain file chooser) is not watched, and the bar says so and why.
+- The page waits until the file has stopped changing (same size and time over two looks 100 ms apart, the header length equals the file size, the JSON parses). A file that is still being written is never shown half done. Writing a temporary file and renaming it over the old one is the safest way for a tool to save, but any way works.
+- The new version is built beside the old one, which stays on screen until the new one has drawn its first frame. A file that fails to load leaves the picture as it was and shows a message; the next good save is picked up.
+- The chip in the bar says **Watching**, **Reloading**, **Not watched** or **Reload failed**; the button next to it pauses the watching. The Load times panel shows where the time of the last reload went.
+- After a page reload the page offers one click to open the same file again (the browser may ask once to allow reading it).
+- A file that is saved again while it is being read is read again, never shown half old and half new, and two quick saves in a row give one reload of the last one. A file that is gone for 5 s is called missing in the bar; if it comes back it is reloaded. When the graphics memory cannot hold the old and the new version together, the old picture is dropped first (a blank moment, with a notice) and the new one is loaded in its place.
+- The small server answers only requests whose `Host` is `127.0.0.1` or `localhost` with its own port, and opens the file only for the moment each part is read, so the tool that saves the file can still rename a temporary file over it.
+- Known limits: every open viewer tab keeps one of the browser's six connections to the server for its change messages, so with six or more tabs on the server at once the reads of a reload can wait; a file system with 2 s file times (FAT32) can hide a save of the same size within 2 s of the last one.
+
 ## Controls
 
 The buttons at the top choose the camera mode; the keys 1 to 4 do the same.
@@ -47,9 +60,10 @@ If Python is missing, `start-polaris.cmd` says so and waits for a key.
 ```
 python -I tools/helper.py test
 python -I tools/selfcheck.py
+python -I tools/ssecheck.py
 ```
 
-`test` runs every test in `tests/` in a headless, throw-away Chrome and exits 0 only when all pass. Every test has a planted break that must make it fail. `selfcheck` proves that each guard of the test harness matters by switching it off and showing that a false pass appears; it exits 0 when every guard is proven.
+`test` runs every test in `tests/` in a headless, throw-away Chrome and exits 0 only when all pass. Every test has a planted break that must make it fail. `selfcheck` proves that each guard of the test harness matters by switching it off and showing that a false pass appears; it exits 0 when every guard is proven. `ssecheck` checks the routes with which `start-polaris.cmd` tells the page that its file changed, the same way (each rule must fail with a defect planted in the server).
 
 ## Licence
 

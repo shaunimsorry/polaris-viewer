@@ -31,13 +31,20 @@ import { fileCameras } from './camera.js';
 import { readAccessor, readAccessorFloat } from './gltf.js';
 import { ClusterBounds, CLUSTER_TRIANGLES, clusterCount } from './clusters.js';
 export { section, poolSection, composeShader } from './shadertext.js';
+import { binBytes, binReady, binDone } from './binstream.js';
 import { isBroken } from './testhooks.js';
 
 export const NODE_FLAG = { VISIBLE: 1, MIRRORED: 2, SELECTED: 4, HIGHLIGHT: 8, COLOUR: 16 };
 export const STRIDES = { nodes: 64, prims: 32, items: 16, materials: 64, clusters: 48, work: 8 };
 const TABLE_BINDING = { nodes: 4, prims: 5, items: 6, materials: 7, clusters: 8, work: 9 };
 const SLICE = 64 * 1024 * 1024;
+const STREAM_SLICE = 32 * 1024 * 1024; // a BIN that is still being read goes up in pieces, each as soon as it is in
 const NO_ATTR = 0xffffffff;
+
+/** Thrown by `untouchable` when a plan reads BIN bytes. */
+const TOUCHED = new Error('the plan needs the BIN bytes');
+/** Stands in for the BIN while a plan is made without the bytes: any use of it throws TOUCHED. */
+const untouchable = new Proxy(Object.create(null), { get() { throw TOUCHED; }, has() { throw TOUCHED; } });
 
 // ------------------------------------------------------------------------ helpers
 
@@ -86,23 +93,26 @@ export function planChunks(model, binLength, pageBytes) {
 
 // ------------------------------------------------------------------------- Scene
 
-export class Scene {
-  /**
-   * @param {GPUDevice} device
-   * @param {{ shaders: { scene: string, bounds: string }, pageBytes?: number, maxPages?: number }} opts
-   */
+/**
+ * What every scene of one device shares: the layouts, the compiled bounds pass and the dummy buffer. One object is
+ * made for the first scene and handed on, as it is, to every scene made beside it (a reload builds the next version of
+ * the file into a second scene), so a device-level field added here reaches all of them and no scene copies fields by
+ * hand. `owner` is the scene that frees it.
+ */
+export class SharedResources {
+  /** @param {GPUDevice} device @param {{ shaders: { scene: string, bounds: string }, pageBytes?: number, maxPages?: number }} opts */
   constructor(device, opts = {}) {
-    this.device = device;
     const lim = device.limits || {};
     const vertexStorage = lim.maxStorageBuffersInVertexStage ?? lim.maxStorageBuffersPerShaderStage ?? 8;
     // vertex stage: pool pages + 6 tables + the cull's list (group 2) must fit
     if (vertexStorage < 8) throw new Error(`this GPU allows ${vertexStorage} storage buffers in the vertex stage; the viewer needs 8`);
+    this.device = device;
     this.pages = Math.max(1, Math.min(opts.maxPages || 4, vertexStorage - 7));
     this.pageBytes = opts.pageBytes;
-    this._createStorage();
-    this.dummy = device.createBuffer({ label: 'pool dummy', size: 16, usage: GPUBufferUsage.STORAGE });
     this.shaders = opts.shaders;
+    this.dummy = device.createBuffer({ label: 'pool dummy', size: 16, usage: GPUBufferUsage.STORAGE });
     this.bounds = new ClusterBounds(device, opts.shaders);
+    this.owner = null;
     const ro = (binding, visibility) => ({ binding, visibility, buffer: { type: 'read-only-storage' } });
     const renderEntries = [];
     for (let i = 0; i < this.pages; i++) renderEntries.push(ro(i, GPUShaderStage.VERTEX));
@@ -116,10 +126,60 @@ export class Scene {
     });
   }
 
+  dispose() {
+    this.dummy.destroy();
+    this.bounds.dispose();
+  }
+}
+
+export class Scene {
+  /**
+   * @param {GPUDevice} device
+   * @param {{ shaders: { scene: string, bounds: string }, pageBytes?: number, maxPages?: number }} opts
+   * @param {SharedResources} [shared] the first scene's shared resources, for a scene made beside it (see `sibling`)
+   */
+  constructor(device, opts = {}, shared = null) {
+    this.device = device;
+    this.shared = shared || new SharedResources(device, opts);
+    if (!this.shared.owner) this.shared.owner = this; // a scene made beside another one is not the owner until it is handed over to
+    this._createStorage();
+  }
+
+  // the shared pieces, under the names the rest of the engine uses
+  get pages() { return this.shared.pages; }
+  get pageBytes() { return this.shared.pageBytes; }
+  get shaders() { return this.shared.shaders; }
+  get dummy() { return this.shared.dummy; }
+  get bounds() { return this.shared.bounds; }
+  get renderLayout() { return this.shared.renderLayout; }
+  get cullLayout() { return this.shared.cullLayout; }
+
+  /**
+   * An empty scene that shares this one's resources (layouts, pipelines, dummy buffer), to load the next version of
+   * the file into while this one is still drawn. Hand it over with `handOver` once it is the one drawn.
+   */
+  sibling() {
+    if (isBroken('sibling-copies-shared-fields')) { // planted break: the sibling gets a copy of the fields known today, not the shared object
+      const { device, pages, pageBytes, shaders, dummy, bounds, renderLayout, cullLayout, owner } = this.shared;
+      return new Scene(device, {}, { device, pages, pageBytes, shaders, dummy, bounds, renderLayout, cullLayout, owner, dispose() {} });
+    }
+    return new Scene(this.device, {}, this.shared);
+  }
+
+  /** `next` replaces this scene: it takes over the shared resources, whose last owner destroys them in `dispose`. */
+  handOver(next) {
+    if (this.shared.owner === this) this.shared.owner = next;
+  }
+
   _createStorage() {
     this.pool = new GeometryPool(this.device, { pageBytes: this.pageBytes, maxPages: this.pages });
     this.tables = {};
-    for (const name of Object.keys(STRIDES)) this.tables[name] = new SlotTable(this.device, { name, stride: STRIDES[name] });
+    try {
+      for (const name of Object.keys(STRIDES)) this.tables[name] = new SlotTable(this.device, { name, stride: STRIDES[name] });
+    } catch (e) { // a table that could not be made (no memory): the ones made before it are freed, not lost
+      for (const t of Object.values(this.tables)) t.dispose();
+      throw e;
+    }
     this.graph = null;
     this.model = null;
     this.info = null;
@@ -220,23 +280,38 @@ export class Scene {
     this.graph = graph;
 
     // ---- primitives that can be drawn, one record per (mesh, primitive) used by a live node
-    const skipped = [];
-    const primKey = new Map();
-    const plans = []; // one per prim slot
+    const stream = bin && typeof bin.ready === 'function' ? bin : null; // a BIN still being read (src/core/binstream.js)
     const usedMeshes = new Set();
     for (const i of graph.order) if (model.nodes[i].mesh >= 0) usedMeshes.add(model.nodes[i].mesh);
-    const meshPrims = new Map(); // mesh -> [prim slot, ...]
-    for (const m of usedMeshes) {
-      const list = [];
-      model.meshes[m].primitives.forEach((p, k) => {
-        const plan = this._planPrimitive(model, bin, p, m, k, skipped);
-        if (plan === null) return;
-        primKey.set(`${m}:${k}`, plans.length);
-        list.push(plans.length);
-        plans.push(plan);
-      });
-      meshPrims.set(m, list);
-    }
+    const planAll = (planBin) => {
+      const skipped = [];
+      const primKey = new Map();
+      const plans = []; // one per prim slot
+      for (const m of usedMeshes) {
+        model.meshes[m].primitives.forEach((p, k) => {
+          const plan = this._planPrimitive(model, planBin, p, m, k, skipped);
+          if (plan === null) return;
+          primKey.set(`${m}:${k}`, plans.length);
+          plans.push(plan);
+        });
+      }
+      return { skipped, primKey, plans };
+    };
+    let planned;
+    if (stream) {
+      // Plan without the bytes. A primitive that has to be read or converted on the CPU touches them, and
+      // then the whole BIN is waited for and the plan made again; the usual file never does, so the
+      // upload below starts while the rest is still being read.
+      try {
+        planned = planAll(isBroken('binstream-plans-early') ? stream.bytes : untouchable); // planted break: the plan reads bytes that are not there yet
+      } catch (e) {
+        if (e !== TOUCHED) throw e;
+        await stream.done;
+        planned = planAll(stream.bytes);
+      }
+    } else planned = planAll(bin);
+    const { skipped, primKey, plans } = planned;
+    bin = binBytes(bin);
 
     // ---- the pool: the BIN as it is, then converted data
     const binLength = bin ? bin.length : 0;
@@ -272,15 +347,18 @@ export class Scene {
     t0 = performance.now();
     // upload the BIN in slices; wait now and then so staging memory stays bounded
     let sinceWait = 0;
+    const slice = stream ? STREAM_SLICE : SLICE;
     for (const c of chunks) {
-      for (let at = c.start; at < c.end; at += SLICE) {
-        const end = Math.min(c.end, at + SLICE);
+      for (let at = c.start; at < c.end; at += slice) {
+        const end = Math.min(c.end, at + slice);
+        await binReady(stream, Math.min(end, bin.length)); // a slice goes up when it has been read
         const part = bin.subarray(at, Math.min(end, bin.length));
         const padded = part.byteLength % 4 === 0 ? part : (() => { const p = new Uint8Array(Math.ceil(part.byteLength / 4) * 4); p.set(part); return p; })();
         this.pool.write(c.alloc.page, c.alloc.offset + (at - c.start), padded);
         if (++sinceWait >= 2) { await this.device.queue.onSubmittedWorkDone(); sinceWait = 0; }
       }
     }
+    await binDone(stream); // all of it has been read (the slices above covered it, unless the BIN has bytes no chunk holds)
     await this.device.queue.onSubmittedWorkDone();
     mark('binUpload', t0);
     t0 = performance.now();
@@ -469,10 +547,15 @@ export class Scene {
     return plan;
   }
 
-  dispose() {
+  /** Free the tables and the pool of this scene (what a reload leaves behind), and nothing shared. */
+  disposeStorage() {
     for (const t of Object.values(this.tables)) t.dispose();
     this.pool.dispose();
-    this.dummy.destroy();
-    this.bounds.dispose();
+  }
+
+  dispose() {
+    this.disposeStorage();
+    if (this.shared.owner !== this) return;
+    this.shared.dispose();
   }
 }

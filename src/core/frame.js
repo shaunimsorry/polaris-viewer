@@ -70,6 +70,18 @@ export function createTextureTarget(device, width, height, format = 'rgba8unorm'
   return { width, height, format, texture, view: () => texture.createView(), destroy: () => texture.destroy() };
 }
 
+/** The error a failed load throws: the JavaScript error, with the GPU's text when there was one. */
+function loadError(failure, gpuError) {
+  if (!gpuError) return failure;
+  const text = (failure && failure.message) || '';
+  return new Error(failure ? `${text} (GPU error: ${gpuError})` : `The GPU reported an error while the file was loaded: ${gpuError}`);
+}
+
+/** Did this error come from a lack of memory (the browser words it in a few ways)? */
+function isOutOfMemory(e) {
+  return Boolean(e) && /out.of.memory|OutOfMemory|failed to allocate/i.test(`${e.name || ''} ${e.message || ''}`);
+}
+
 export class Frame {
   constructor(opts) {
     this.device = opts.device;
@@ -120,11 +132,24 @@ export class Frame {
     this.loadPhases = null;
     this.loading = false; // a load is running: the scheduler draws nothing meanwhile
     this._loadChain = Promise.resolve(); // loads run one after the other
+    this._sceneEpoch = 0; // counts the scenes swapped in by a reload
+    this._frameWaiters = []; // callbacks for the next frame that is drawn
   }
 
   /** Learn when the device is lost (its `lost` promise settles); a stand-in without one is never lost. */
   _watchLoss(lost) {
-    if (lost && typeof lost.then === 'function') lost.then(() => { this.deviceLost = true; }, () => { this.deviceLost = true; });
+    if (lost && typeof lost.then === 'function') lost.then(() => this._onDeviceLost(), () => this._onDeviceLost());
+  }
+
+  /** The device is gone: the loop draws nothing more, so whoever waits for the next drawn frame is let go (a swap must not wait for a tick that never comes). */
+  _onDeviceLost() {
+    this.deviceLost = true;
+    if (!isBroken('commit-waits-after-loss')) this._releaseWaiters(); // planted break: the waiters stay
+  }
+
+  /** Let every callback that waits for the next drawn frame go on. */
+  _releaseWaiters() {
+    if (this._frameWaiters.length) for (const fn of this._frameWaiters.splice(0)) fn();
   }
 
   async init() {
@@ -198,6 +223,193 @@ export class Frame {
     return run;
   }
 
+  /**
+   * Build the next version of the open file beside the one on screen. The old scene keeps drawing (and the camera
+   * keeps moving) meanwhile; the new one is built into storage of its own. Resolves with
+   * `{ info, phases, fellBack, commit(), discard() }` once the new scene is on the GPU; call exactly one of the two. A load
+   * that fails (a JavaScript error or a GPU error) rejects and leaves the picture as it was. Loads and reloads run
+   * one at a time: the next one waits until `commit` or `discard` has finished. When the GPU has no room for the two
+   * scenes together, the old one is freed first and the new one loaded in its place (`fellBack` is true, the picture
+   * is blank until `commit`, `onNotice` says so once, and `discard` cannot bring the old version back).
+   * @param {object} model @param {Uint8Array | null} bin
+   * @param {(phase: string, ms: number) => void} [onPhase]
+   */
+  stageReload(model, bin, onPhase) {
+    let release = null;
+    const held = new Promise((resolve) => { release = resolve; });
+    const run = this._loadChain.then(() => this._stage(model, bin, onPhase, release));
+    this._loadChain = run.then(() => held, () => {});
+    return run;
+  }
+
+  /** `stageReload`, then `commit`: the new file replaces the old one, the camera and the mode stay. */
+  async reload(model, bin, onPhase) {
+    const staged = await this.stageReload(model, bin, onPhase);
+    return staged.commit();
+  }
+
+  async _stage(model, bin, onPhase, release) {
+    const old = this.scene;
+    const mem = this.mem;
+    const peakBefore = mem ? mem.peak : 0;
+    const bytesBefore = mem ? mem.bytes : 0;
+    const hadFile = old.info !== null;
+    if (mem) mem.peak = mem.bytes; // the peak of this swap, counted from here
+    const phases = {};
+    const note = (n, ms) => { phases[n] = ms; if (onPhase) onPhase(n, ms); };
+    let built;
+    try {
+      built = await this._buildBeside(old, model, bin, note);
+    } catch (e) { // whatever goes wrong, the next load or reload must not be left waiting
+      release();
+      throw e;
+    }
+    if (built.error) {
+      if (isBroken('reload-failure-drops-old')) this._clearScene(); // planted break: a failed reload empties the scene, as a failed first load does
+      if (mem) mem.peak = Math.max(peakBefore, mem.peak);
+      // two scenes did not fit in GPU memory: once, the old one goes first (a blank moment) and the new one is loaded in its place
+      if (built.oom && !isBroken('reload-oom-no-fallback')) return this._stageInPlace(model, bin, note, phases, { release, mem, peakBefore, bytesBefore, hadFile });
+      release();
+      throw built.error;
+    }
+    const { next, info } = built;
+    let finished = false;
+    const once = () => { if (finished) throw new Error('this staged reload was already committed or discarded'); finished = true; };
+    return {
+      info,
+      phases,
+      fellBack: false,
+      stagedBytes: mem ? mem.bytes - bytesBefore : null,
+      discard: () => { once(); next.disposeStorage(); if (mem) mem.peak = Math.max(peakBefore, mem.peak); release(); },
+      commit: () => { once(); return this._commit(old, next, info, phases, { mem, peakBefore, bytesBefore, release, hadFile }); },
+    };
+  }
+
+  /**
+   * Make an empty scene beside `old` and load the model into it, with the GPU's errors collected.
+   * @returns {Promise<{ next: object, info: object } | { error: Error, oom: boolean }>} the second when the load failed (what it made is freed)
+   */
+  async _buildBeside(old, model, bin, note) {
+    const dev = this.device;
+    dev.pushErrorScope('out-of-memory');
+    dev.pushErrorScope('validation');
+    let next = null;
+    let info = null;
+    let failure = null;
+    try {
+      next = old.sibling();
+      info = await next.load(model, bin, { onPhase: note });
+      await dev.queue.onSubmittedWorkDone();
+    } catch (e) {
+      failure = e;
+    }
+    const gpu = await this._popLoadScopes();
+    if (!failure && !gpu.text) return { next, info };
+    if (next) next.disposeStorage(); // the old picture stays
+    return { error: loadError(failure, gpu.text), oom: gpu.oom || isOutOfMemory(failure) };
+  }
+
+  /**
+   * The fallback of a reload that ran out of GPU memory beside the old scene: free the old scene, then load the
+   * model into the scene that is drawn. The picture is blank until `commit`; the camera stays. Failing now leaves
+   * the scene empty, as a failed first load does. `discard` cannot bring the old version back: it only lets the
+   * next load go on, and what is loaded stays.
+   */
+  async _stageInPlace(model, bin, note, phases, { release, mem, peakBefore, bytesBefore, hadFile }) {
+    const dev = this.device;
+    this.loading = true;
+    this._notice('The new version of the file did not fit in graphics memory beside the old one, so the old picture was dropped first.');
+    this._clearScene();
+    dev.pushErrorScope('out-of-memory');
+    dev.pushErrorScope('validation');
+    let info = null;
+    let failure = null;
+    try {
+      info = await this.scene.load(model, bin, { onPhase: note });
+      await dev.queue.onSubmittedWorkDone();
+    } catch (e) {
+      failure = e;
+    }
+    const gpu = await this._popLoadScopes();
+    this.loading = false;
+    if (failure || gpu.text) {
+      this._clearScene();
+      this.invalidate();
+      if (mem) mem.peak = Math.max(peakBefore, mem.peak);
+      release();
+      throw loadError(failure, gpu.text);
+    }
+    let finished = false;
+    const once = () => { if (finished) throw new Error('this staged reload was already committed or discarded'); finished = true; };
+    const scene = this.scene;
+    return {
+      info,
+      phases,
+      fellBack: true,
+      stagedBytes: mem ? mem.bytes - bytesBefore : null,
+      discard: () => { once(); this.invalidate(); if (mem) mem.peak = Math.max(peakBefore, mem.peak); release(); },
+      commit: () => { once(); return this._commit(scene, scene, info, phases, { mem, peakBefore, bytesBefore, release, hadFile }); },
+    };
+  }
+
+  /**
+   * Make `scene` the one that is drawn, whether it was loaded in place (a first load) or beside the old one (a
+   * reload): the other scene hands the shared resources over, the cull's buffers are made for the new work, the
+   * renderer is told, the load times are kept, and the camera goes to the start view (a new file) or stays and
+   * forgets the ground (a new version of the same file).
+   */
+  _adoptScene(scene, info, phases, { keepCamera }) {
+    const old = this.scene;
+    const swap = old !== scene;
+    this.scene = scene;
+    if (swap) {
+      old.handOver(scene);
+      this._sceneEpoch++;
+    }
+    // a new file has no occlusion history: the cull's buffers are made again (planted break: kept when they would fit)
+    if (!(isBroken('reload-keeps-occlusion-history') && swap && scene.numWork === old.numWork)) this._configureCullers(scene.numWork);
+    if (!(isBroken('commit-skips-adopt-step') && swap)) this.renderer.sceneChanged({ structure: true }); // planted break: a swap leaves the renderer on the old scene
+    this.loadPhases = phases;
+    if (!keepCamera || isBroken('reload-resets-camera')) this.flycam.home({ cameras: info.cameras, box: info.box }, this.aspect); // planted break: a reload starts from the start view
+    // a ground probe asked of the old file says nothing about the new one: its answer is dropped, and the ground asked for again
+    if (!isBroken('reload-applies-stale-probe')) this.flycam._forgetGround();
+  }
+
+  /** Swap the staged scene in, draw its first frame, then free the old scene. */
+  async _commit(old, next, info, phases, { mem, peakBefore, bytesBefore, release, hadFile }) {
+    try {
+      this._adoptScene(next, info, phases, { keepCamera: hadFile });
+      const t0 = performance.now();
+      if (this.target) {
+        // the GPU already has its frames: this one takes its turn (never after the device is lost: no tick will come)
+        const wait = this._inFlight >= this.maxInFlight && this.scheduler && (!this.deviceLost || isBroken('commit-waits-after-loss')); // planted break: waits for a tick of a lost device
+        if (wait) {
+          const drawn = new Promise((resolve) => this._frameWaiters.push(resolve));
+          this.invalidate();
+          await drawn;
+        } else if (!this.deviceLost) {
+          this.renderFrame();
+          if (!isBroken('reload-draws-twice')) this._dirty = false; // planted break: the picture just drawn is asked for again
+        }
+        await this.whenIdle();
+      }
+      const firstFrameMs = performance.now() - t0;
+      if (old !== next && !isBroken('reload-leaks-old-pages')) old.disposeStorage(); // planted break: the old version's pages stay
+      const peakBytes = mem ? mem.peak : null;
+      if (mem) mem.peak = Math.max(peakBefore, mem.peak);
+      return {
+        info,
+        phases,
+        firstFrameMs,
+        peakBytes,
+        beforeBytes: mem ? bytesBefore : null,
+        afterBytes: mem ? mem.bytes : null,
+      };
+    } finally {
+      release();
+    }
+  }
+
   /** Throw away the loaded file: tables, pool and the cull's buffers. Safe at any time. */
   _clearScene() {
     if (isBroken('load-reset-skipped')) return;
@@ -218,37 +430,36 @@ export class Frame {
     const phases = {};
     try {
       info = await this.scene.load(model, bin, { onPhase: (n, ms) => { phases[n] = ms; if (onPhase) onPhase(n, ms); } });
-      this._configureCullers(this.scene.numWork);
-      this.renderer.sceneChanged({ structure: true });
-      this.flycam.home({ cameras: info.cameras, box: info.box }, this.aspect);
-      this.loadPhases = phases;
+      this._adoptScene(this.scene, info, phases, { keepCamera: false });
       await dev.queue.onSubmittedWorkDone();
     } catch (e) {
       failure = e;
     }
-    const gpuError = await this._popLoadScopes();
+    const gpuError = (await this._popLoadScopes()).text;
     this.loading = false;
     if (failure || gpuError) {
       this._clearScene();
       this.invalidate();
-      if (!gpuError) throw failure;
-      const text = (failure && failure.message) || '';
-      throw new Error(failure ? `${text} (GPU error: ${gpuError})` : `The GPU reported an error while the file was loaded: ${gpuError}`);
+      throw loadError(failure, gpuError);
     }
     this.invalidate();
     return info;
   }
 
-  /** Pop the two scopes pushed by `_load`; the text of the first GPU error among them, or ''. */
+  /** Pop the two scopes pushed by a load: the text of the first GPU error among them, or '', and whether one of them was out of memory. */
   async _popLoadScopes() {
     let text = '';
-    for (let i = 0; i < 2; i++) {
+    let oom = false;
+    for (let i = 0; i < 2; i++) { // the validation scope was pushed last, so it comes off first
       try {
         const err = await this.device.popErrorScope();
-        if (err && !text) text = err.message || String(err);
+        if (err) {
+          if (!text) text = err.message || String(err);
+          if (i === 1) oom = true;
+        }
       } catch { /* the device is gone: its loss is reported on its own */ }
     }
-    return isBroken('load-gpu-errors-ignored') ? '' : text;
+    return isBroken('load-gpu-errors-ignored') ? { text: '', oom: false } : { text, oom };
   }
 
   _ensureTargets() {
@@ -328,6 +539,7 @@ export class Frame {
     this.cpuMs = performance.now() - t0;
     this.cpuAvgMs = this.frames === 1 ? this.cpuMs : this.cpuAvgMs * 0.9 + this.cpuMs * 0.1;
     this.lastRendered = this.camera.revision;
+    this._releaseWaiters();
     if (this.onFrame) this.onFrame(this.stats());
     return { cpuMs: this.cpuMs };
   }
@@ -402,6 +614,7 @@ export class Frame {
     }
     this._epoch++;
     this._inFlight = 0;
+    this._releaseWaiters(); // the tick goes on and draws; a swap that waited for its turn is let go with it
     return false;
   }
 

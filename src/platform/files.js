@@ -16,14 +16,45 @@
 // Every path ends in a callback with something `openSource` (src/platform/source.js) accepts:
 // a File, or a URL string. A URL from the address bar is checked first (`checkFileUrl`): the page
 // opens files from its own server only.
+//
+// Where the browser can give a file handle (the picker `showOpenFilePicker`, a dropped item's
+// `getAsFileSystemHandle()`), the callback gets it as a second argument: a handle can be asked again
+// for the file as it is now, which is how the page sees that the file was saved (src/platform/live.js).
+// Without one (a plain file input, an older browser) the second argument is null and the file is not watched.
 
 import { isBroken } from '../core/testhooks.js';
 
-/** Wire a file input and a drop zone. `onFile(file)` is called with a File. Returns a function that removes the listeners. */
+/** Whether this browser has the file picker that returns a handle. */
+export const canPickHandle = () => typeof showOpenFilePicker === 'function';
+
+/**
+ * Ask the user for a GLB with the picker that returns a handle. Resolves with `{ file, handle }`, or with null
+ * when the user cancelled.
+ */
+export async function pickHandle() {
+  let handles;
+  try {
+    handles = await showOpenFilePicker({
+      multiple: false,
+      types: [{ description: 'GLB files', accept: { 'model/gltf-binary': ['.glb'] } }],
+    });
+  } catch (e) {
+    if (e && e.name === 'AbortError') return null;
+    throw e;
+  }
+  const handle = handles[0];
+  return { handle, file: await handle.getFile() };
+}
+
+/**
+ * Wire a file input and a drop zone. `onFile(file, handle)` is called with a File and, when the browser gave one,
+ * its handle (else null). The handle may be a promise: a dropped item's handle is asked for during the drop and
+ * answers a moment later. Returns a function that removes the listeners.
+ */
 export function wireFileInputs({ input, dropTarget, onFile }) {
   const onChange = () => {
     const f = input.files && input.files[0];
-    if (f) onFile(f);
+    if (f) onFile(f, null);
     input.value = '';
   };
   const onOver = (ev) => { ev.preventDefault(); dropTarget.classList.add('dragging'); };
@@ -31,8 +62,15 @@ export function wireFileInputs({ input, dropTarget, onFile }) {
   const onDrop = (ev) => {
     ev.preventDefault();
     dropTarget.classList.remove('dragging');
-    const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
-    if (f) onFile(f);
+    const dt = ev.dataTransfer;
+    if (!dt) return;
+    // the handle must be asked for now, while the drop is being handled: the items are gone afterwards
+    const item = dt.items ? [...dt.items].find((i) => i.kind === 'file') : null;
+    const handle = item && typeof item.getAsFileSystemHandle === 'function' && !isBroken('drop-handle-ignored')
+      ? item.getAsFileSystemHandle().then((h) => (h && h.kind === 'file' ? h : null), () => null)
+      : null;
+    const f = dt.files && dt.files[0];
+    if (f) onFile(f, handle);
   };
   input.addEventListener('change', onChange);
   dropTarget.addEventListener('dragover', onOver);

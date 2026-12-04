@@ -36,6 +36,7 @@
 // example "accessor 12: byteOffset + size beyond bufferView 3".
 
 import { readGlb } from './glb.js';
+import { readBinStreamed, BIN_PART_BYTES } from './binstream.js';
 import { isBroken } from './testhooks.js';
 
 export class GltfError extends Error {
@@ -1114,21 +1115,31 @@ export function sceneRoots(model) {
  * hold the JSON root, so the rest of the parsed JSON can be freed. The result does not carry
  * the parsed JSON either, unless `keepJson` is true.
  * @param {{ size: number, read: Function } | ArrayBuffer | ArrayBufferView} input a byte source (see glb.js)
- * @param {{ readBin?: boolean, keepJson?: boolean }} [opts]
- * @returns {Promise<{ model: object, glb: object, bin: Uint8Array | null, phases: object, json?: object }>}
+ * @param {{ readBin?: boolean, streamBin?: boolean, binPartBytes?: number, keepJson?: boolean, read?: object }} [opts] `read`: the result of `readGlb` for this
+ *   input, when the caller has it already (a file that was checked before loading): the header and the JSON are not read again.
+ *   `streamBin` (with `readBin`): `bin` is a stream that is still being filled, not the bytes (see binstream.js); `binPartBytes` sets the size of a part
+ * @returns {Promise<{ model: object, glb: object, bin: Uint8Array | object | null, phases: object, json?: object }>}
  *   `glb` is what `readGlb` returned without `json`. `phases`: readMs (open, header, chunk
  *   table, JSON bytes), decodeMs, parseMs, buildMs, and binMs and boundsMs (0 unless `readBin`).
  */
 export async function loadGlb(input, opts = {}) {
-  const { json, ...glb } = await readGlb(input);
+  // streamBin: the BIN is read in parts while the model is built, and `bin` is a stream (src/core/binstream.js)
+  const streaming = Boolean(opts.readBin && opts.streamBin);
+  let stream = null;
+  const start = (range, source) => { stream = readBinStreamed(source, range, { partBytes: opts.binPartBytes || BIN_PART_BYTES }); };
+  const { json, ...glb } = opts.read || await readGlb(input, streaming ? { onBin: start } : {});
+  if (streaming && glb.bin && stream === null) start(glb.bin, glb.source);
   const t0 = performance.now();
   const model = buildModel(json, { binLength: glb.bin ? glb.bin.length : undefined });
   for (const w of glb.warnings) model.warnings.push(w);
   const t1 = performance.now();
   let bin = null;
-  if (opts.readBin && glb.bin) bin = await glb.source.read(glb.bin.offset, glb.bin.length);
+  if (stream) {
+    if (model.accessors.some((a) => a.boundsMissing)) { await stream.done; computeMissingBounds(model, stream.bytes); } // the data is needed now
+    bin = stream;
+  } else if (opts.readBin && glb.bin) bin = await glb.source.read(glb.bin.offset, glb.bin.length);
   const t2 = performance.now();
-  if (bin) computeMissingBounds(model, bin);
+  if (bin && !stream) computeMissingBounds(model, bin);
   const t3 = performance.now();
   const out = { model, glb, bin, phases: { ...glb.phases, buildMs: t1 - t0, binMs: t2 - t1, boundsMs: t3 - t2 } };
   if (opts.keepJson || isBroken('gltf-load-keeps-json')) out.json = json;
