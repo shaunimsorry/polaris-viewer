@@ -26,7 +26,7 @@ import { isBroken } from '../core/testhooks.js';
 
 /** The view modes by name, in the order of the bar: the modes of the design first. Others follow, sorted by name. */
 export const MODE_ORDER = Object.freeze(['flat', 'solid', 'lit', 'material', 'wire', 'debug']);
-export const MODE_LABELS = Object.freeze({ flat: 'Flat', solid: 'Solid', lit: 'Lit', material: 'Material', wire: 'Wire', debug: 'Debug' });
+export const MODE_LABELS = Object.freeze({ flat: 'Flat', solid: 'Solid', lit: 'Lit', material: 'Material', wire: 'Wire', wireflat: 'Wire over Flat', debug: 'Debug' });
 /** The modes Z steps through, in this order, skipping the ones that are not registered. */
 export const CYCLE_ORDER = Object.freeze(['flat', 'solid', 'lit', 'material']);
 

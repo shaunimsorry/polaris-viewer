@@ -34,6 +34,7 @@ import { saveHandle, loadHandle, allowRead } from '../platform/handlestore.js';
 import { createFrame, TIMED_PASSES } from '../core/frame.js';
 import { createFlatRenderer, FLAT_WGSL } from '../render/flat/index.js';
 import { createDebugRenderer, DEBUG_WGSL, DEBUG_VIEWS } from '../render/debug/index.js';
+import { createWireRenderer, createWireFlatRenderer, WIRE_WGSL } from '../render/wire/index.js';
 import { createKeys, wireCameraKeys } from './keys.js';
 import { createModeBar, createNotesBadge, wireLoadNotes } from './viewmodes.js';
 import { mountTree } from './tree.js';
@@ -324,7 +325,7 @@ async function start() {
   if (gpu.fallback) addNotice(gpu.warnings[0]);
   gpu.device.lost.then((info) => { showMessage('The GPU device was lost', [info.message || info.reason, 'Reload the page.'], true); });
 
-  const shaders = await loadShaders([FLAT_WGSL, DEBUG_WGSL]); // the core's files and those of each registered renderer
+  const shaders = await loadShaders([FLAT_WGSL, DEBUG_WGSL, WIRE_WGSL]); // the core's files and those of each registered renderer
   const canvas = $('canvas');
   const { format, target, resize } = createCanvasTarget(canvas, gpu.device);
   const timing = gpu.timestamps ? new TimestampRing(gpu.device, TIMED_PASSES) : null;
@@ -337,6 +338,8 @@ async function start() {
     // the renderers: the first is shown first, the others are made in the background; one line each (Wire, Solid, Lit ... are added here)
     renderers: {
       flat: createFlatRenderer,
+      wire: createWireRenderer,
+      wireflat: createWireFlatRenderer,
       debug: () => createDebugRenderer({ view: () => (modeBar ? modeBar.debugView() : DEBUG_VIEWS[0].name) }),
     },
   });
