@@ -45,7 +45,7 @@ The buttons at the top choose the camera mode; the keys 1 to 4 do the same.
 - W A S D or the arrow keys move; in Free, E goes up and Q goes down. Hold Shift for ten times the speed.
 - Walk and Drive follow the ground under you and glide over steps. Walls are not solid yet: you can walk and fly through them.
 - Choosing Walk or Drive from Orbit or Free puts you on the ground under the middle of the picture, looking the same way with the view levelled; if that is a wall you stand one metre in front of it, and if it is a roof you stand on the roof. When the middle of the picture is the sky you start under the point Orbit was turning round. Switching between Walk and Drive does not move you.
-- Home (button, the Home key or H) returns to the start view. The list of cameras cuts to a camera of the file, by the name of its node.
+- Home (button or the Home key) returns to the start view. The list of cameras cuts to a camera of the file, by the name of its node.
 - The Frame timer shows the view mode, the mode, the speed, the eye height above the ground, what the ground check costs, and the GPU time of every pass the view mode draws with.
 
 ### View modes
@@ -62,7 +62,8 @@ The Help button lists every key and mouse route, made from the same table the vi
 |---|---|
 | W A S D, arrows, E, Q, Shift | Move, up and down, ten times faster. |
 | 1 2 3 4 (also Numpad 1 to 4) | Orbit, Walk, Drive, Free. |
-| Home, H | Back to the start view. |
+| Home | Back to the start view. |
+| H, Alt+H, Shift+H | Hide the selected objects (and deselect them), show all objects, hide everything except the selected objects. |
 | F | Frame the selection (not yet). |
 | Z, Shift+Z | Next view mode; Wire on and off. |
 | T, N, M | The Objects panel on the left, the Info and Look panel on the right, Measure (not yet). The Objects panel and the Info tab work (see Selecting objects); the Look tab and Measure are placeholders for now. |
@@ -75,10 +76,10 @@ The Help button lists every key and mouse route, made from the same table the vi
 
 Click an object to select it. The selection is drawn with an orange outline in every view mode: light orange round the object selected last (the active one), darker orange round the others. Where the object is behind something else the line is fainter. The outline costs nothing while nothing is selected, and the picture is then exactly the one without it.
 
-- **Info tab** (right panel, N): the name of the object, its path and key, its materials with a swatch of the colour, its triangles, its size, its extras as a table, and, when you clicked it, the point you clicked and how far that is from the eye. The buttons: **Hide** (hide the selected objects and everything below them), **Isolate** (hide everything except the selected objects), **Frame** (put the selected objects in the middle of the view), **Copy key** (the identity key, the names from the top of the file down, which is what the page uses to remember a selection), and **Show all**.
-- **Objects panel** (left panel, T): every node of the file as a tree, with a search box (it shows the nodes whose name holds the text, and the ones above them). A click selects, Shift or Ctrl+click adds or takes out, a double click frames. The eye in front of a row shows or hides that node and everything below it (a half eye: some of what is below is hidden). The list is drawn only for the rows on screen, so a file of 60,000 nodes stays smooth. With the list focused, Up, Down, Home and End move along the rows, Right opens a group and Left closes it, Enter or Space selects.
+- **Info tab** (right panel, N): the name of the object, its path and key, its materials with a swatch of the colour, its triangles, its size, its extras as a table, and, when you clicked it, the point you clicked and how far that is from the eye. The buttons: **Hide** (hide the selected objects and everything below them, and deselect them; key H), **Isolate** (hide everything except the selected objects; key Shift+H), **Frame** (put the selected objects in the middle of the view), **Copy key** (the identity key, the names from the top of the file down, which is what the page uses to remember a selection), and **Show all** (key Alt+H).
+- **Objects panel** (left panel, T): every node of the file as a tree, with a search box (it shows the nodes whose name holds the text, and the ones above them). A click selects, Shift or Ctrl+click adds or takes out, a double click frames. The eye in front of a row shows or hides that node and everything below it (a half eye: some of what is below is hidden). The list is drawn only for the rows on screen, so a file of 60,000 nodes stays smooth. With the list focused, Up, Down, Home and End move along the rows, Right opens a group and Left closes it, Enter selects, Space shows or hides the row (what a click on its eye does). Each row is read out with its name, how many children it has and whether it is hidden, and its place among its siblings.
 - What is selected and what is hidden is kept by node key: when the file is saved again and reloaded, the objects that are still in it stay selected and hidden. A different file starts with nothing selected and nothing hidden.
-- The keys for Hide, Show all and Isolate are not decided yet (H keeps taking you to the start view), so for now they are the buttons.
+- A group that was hidden as a whole stays hidden as a whole over a reload: a child that the new version of the file added to it is hidden too (once part of the group has been shown again, only what is hidden is remembered).
 
 ### Notes about the file
 

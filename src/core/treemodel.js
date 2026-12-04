@@ -20,6 +20,7 @@
 //   model.rowCount;  model.nodeAt(i);  model.depthAt(i);  model.rowOf(node);
 //   model.toggle(node);  model.expandTo(node);  model.setSearch('beam');
 //   model.childCount(node);  model.label(node);
+//   model.posInSet(node);  model.setSize(node);   // the place of a row among its siblings that are shown, and how many there are (for aria-posinset / aria-setsize)
 //
 // A search shows the nodes whose name holds the text (any case) and the nodes above them, all open; an empty search is the tree as it was.
 
@@ -57,6 +58,8 @@ export class TreeModel {
     this.query = '';
     this.rows = new Int32Array(0);
     this.rowIndex = new Int32Array(n).fill(-1); // node -> its row, -1 when it has none
+    this.pos = new Int32Array(n); // node -> its place (from 1) among the siblings that are shown
+    this.size = new Int32Array(n); // node -> how many siblings are shown, itself included
     this._rebuild();
     this.buildMs = performance.now() - t0;
   }
@@ -72,6 +75,12 @@ export class TreeModel {
   label(node) { return labelOf(this.nodes[node].name); }
 
   isOpen(node) { return this.open[node] === 1; }
+
+  /** The place of a row (from 1) among the siblings that are shown (the roots are siblings), for `aria-posinset`. */
+  posInSet(node) { return this.pos[node]; }
+
+  /** How many siblings are shown, the row's own included, for `aria-setsize`. */
+  setSize(node) { return this.size[node]; }
 
   /** The row of a node, or -1 when it is not shown (a branch above it is closed, or the search does not show it). */
   rowOf(node) { return this.rowIndex[node]; }
@@ -112,14 +121,21 @@ export class TreeModel {
 
   _rebuild() {
     const rows = [];
+    const place = (list, shown) => { // the places of the siblings in `list` that are shown (all of them when `shown` is null)
+      let count = 0;
+      for (const c of list) if (this.live[c] && (shown === null || shown[c])) this.pos[c] = ++count;
+      for (const c of list) if (this.live[c] && (shown === null || shown[c])) this.size[c] = count;
+    };
     if (this.query === '') {
       const stack = [];
+      place(this.roots, null);
       for (let k = this.roots.length - 1; k >= 0; k--) stack.push(this.roots[k]);
       while (stack.length) {
         const i = stack.pop();
         rows.push(i);
         if (this.open[i] === 1 && this.kids[i] > 0) {
           const kids = this.nodes[i].children;
+          place(kids, null);
           for (let k = kids.length - 1; k >= 0; k--) if (this.live[kids[k]]) stack.push(kids[k]);
         }
       }
@@ -139,11 +155,13 @@ export class TreeModel {
         }
       }
       const stack = [];
+      place(this.roots, shown);
       for (let k = this.roots.length - 1; k >= 0; k--) if (shown[this.roots[k]]) stack.push(this.roots[k]);
       while (stack.length) {
         const i = stack.pop();
         rows.push(i);
         const kids = this.nodes[i].children;
+        place(kids, shown);
         for (let k = kids.length - 1; k >= 0; k--) if (this.live[kids[k]] && shown[kids[k]]) stack.push(kids[k]);
       }
     }

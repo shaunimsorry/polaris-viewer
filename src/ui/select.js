@@ -18,8 +18,9 @@
 // (Walk, Drive, Free). The handlers are registered for the actions `select` and `select.extend` and return `true` when they take the click, so a
 // handler registered later (Measure) comes first and can take it instead.
 //
-// The actions `object.hide`, `object.showAll` and `object.isolate` are registered here with their handlers (the buttons of the Info panel and of the
-// tree call them through the registry); the key rows for H, Alt+H and Shift+H wait for the owner (D1), and when they come the table is the only edit.
+// The actions `object.hide`, `object.showAll` and `object.isolate` are registered here with their handlers: the buttons of the Info panel and the keys
+// H (hide the selection), Alt+H (show all) and Shift+H (isolate the selection) call them through the registry. Hide also deselects, as Blender does: what
+// is hidden is not an object to act on any more, and it would still be outlined and listed in the Info panel.
 
 import { isBroken } from '../core/testhooks.js';
 import { visibilityOf } from '../core/visibility.js';
@@ -33,7 +34,9 @@ import { keyIndex } from '../core/selection.js';
 export function canvasPoint(canvas, clientX, clientY) {
   const rect = canvas.getBoundingClientRect();
   if (!(rect.width > 0) || !(rect.height > 0)) return null;
-  return { x: (clientX - rect.left) * canvas.width / rect.width, y: (clientY - rect.top) * canvas.height / rect.height };
+  const sx = isBroken('pick-ignores-canvas-scale') ? 1 : canvas.width / rect.width; // planted break: the size of the canvas on the page is taken for the size of the picture
+  const sy = isBroken('pick-ignores-canvas-scale') ? 1 : canvas.height / rect.height;
+  return { x: (clientX - rect.left) * sx, y: (clientY - rect.top) * sy };
 }
 
 /**
@@ -48,7 +51,7 @@ export function frameKeys(ctx, keys) {
   if (!box) return false;
   const ok = ctx.frame.flycam.frameBox(box.min, box.max, ctx.frame.aspect);
   if (ok) {
-    if (typeof document !== 'undefined') for (const b of document.querySelectorAll('[data-mode]')) b.setAttribute('aria-pressed', String(b.dataset.mode === ctx.frame.flycam.mode)); // the camera mode buttons, as the page keeps them
+    if (ctx.modeBar && typeof ctx.modeBar.update === 'function' && !isBroken('frame-skips-mode-bar')) ctx.modeBar.update(); // the camera mode buttons, as the page keeps them (planted break: they are not brought up to date)
     ctx.frame.wake();
   }
   return ok;
@@ -64,6 +67,10 @@ export function wireSelect(ctx, { onPick = () => {} } = {}) {
   const keys = ctx.keys;
   let lastPick = null;
   let order = 0; // clicks answered in the order they were made: an answer that comes after a newer click's is dropped
+
+  // the point that was clicked belongs to the file that was shown: a new file or a new version (the object may have moved) drops it
+  const forget = () => { if (!isBroken('pick-kept-over-swap')) lastPick = null; }; // planted break: the point of the old file stays
+  const offs = [ctx.frame.on('swap', forget), ctx.frame.on('reset', forget)];
 
   const canvas = () => ctx.canvas || (typeof document !== 'undefined' ? document.getElementById('canvas') : null);
 
@@ -91,12 +98,16 @@ export function wireSelect(ctx, { onPick = () => {} } = {}) {
     }, () => {});
     return true;
   };
-  const offs = [keys.on('select', (g) => click(g, false)), keys.on('select.extend', (g) => click(g, true))];
+  offs.push(keys.on('select', (g) => click(g, false)), keys.on('select.extend', (g) => click(g, true)));
 
   const vis = visibilityOf(ctx.frame);
   const selected = () => (ctx.selection ? ctx.selection.keys() : []);
   offs.push(
-    keys.on('object.hide', () => { vis.hide(selected()); return true; }),
+    keys.on('object.hide', () => {
+      vis.hide(selected());
+      if (ctx.selection && !isBroken('hide-keeps-selection')) ctx.selection.clear(); // planted break: the hidden objects stay selected
+      return true;
+    }),
     keys.on('object.showAll', () => { vis.showAll(); return true; }),
     keys.on('object.isolate', () => { vis.isolate(selected()); return true; }),
   );

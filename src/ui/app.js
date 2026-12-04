@@ -406,7 +406,7 @@ async function start() {
   keys.on('panel.right', () => side.toggle());
   keys.on('panel.measure', () => measure.toggle());
   // what every panel module is given; the picker and the selection are put in the context here when the page has them
-  const panelContext = createPanelContext({ frame, keys, input: app.input, modeBar, panels: { tree, side, measure }, hooks });
+  const panelContext = createPanelContext({ frame, keys, input: app.input, modeBar, panels: { tree, side, measure }, hooks, notice: addNotice });
   panelContext.selection = createSelection(frame);
   // the picker compiles in the background; panels see null until it is ready (x, y in target pixels: offsetX * canvas.width / rect.width)
   createPicker(frame, { timing: gpu.timestamps ? new TimestampRing(gpu.device, ['picker.cull', 'picker.draw']) : null })

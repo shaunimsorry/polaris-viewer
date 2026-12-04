@@ -22,7 +22,9 @@ import { createSelection } from '../src/core/selection.js';
 import { createPicker } from '../src/core/pick.js';
 import { createKeys } from '../src/ui/keys.js';
 import { mountInfo, extrasRows } from '../src/ui/info.js';
+import { canvasPoint } from '../src/ui/select.js';
 import { visibilityOf } from '../src/core/visibility.js';
+import { loadGlb } from '../src/core/gltf.js';
 
 const W = 256;
 const H = 192;
@@ -57,8 +59,8 @@ async function until(cond, what, ms = 3000) {
   }
 }
 
-/** A frame with the scene open, a picker, the key registry, a selection and the Info tab mounted in a page element. */
-async function open(ctx) {
+/** A frame with the scene open, a picker, the key registry, a selection and the Info tab mounted in a page element. `rect`: where the canvas is on the page (the whole picture's size, at 0, 0, by default). */
+async function open(ctx, { rect = null, notice = null } = {}) {
   const env = await makeFrame(ctx, { width: W, height: H });
   const file = scene();
   await openBytes(env.frame, file.bytes);
@@ -69,10 +71,10 @@ async function open(ctx) {
   const selection = createSelection(env.frame);
   const keys = createKeys();
   const state = { locked: false };
-  const canvas = { width: W, height: H, getBoundingClientRect: () => ({ left: 0, top: 0, width: W, height: H }) };
+  const canvas = { width: W, height: H, getBoundingClientRect: () => rect || { left: 0, top: 0, width: W, height: H } };
   const host = document.createElement('div');
   document.body.append(host);
-  const pctx = { frame: env.frame, keys, selection, picker, canvas, input: { locked: () => state.locked } };
+  const pctx = { frame: env.frame, keys, selection, picker, canvas, input: { locked: () => state.locked }, ...(notice ? { notice } : {}) };
   const info = mountInfo(host, pctx);
   const done = env.done;
   env.done = () => { info.dispose(); host.remove(); selection.dispose(); picker.dispose(); done(); };
@@ -167,9 +169,12 @@ export const tests = [
         button('Hide').click();
         ctx.eq(vis.isVisible(t.nodes.b), false, 'Hide hides the selected object');
         ctx.eq(vis.isVisible(t.nodes.a), true, 'and only that');
-        ctx.assert(readPanel(host).title === 'b' && host.querySelector('.info-sub').textContent.includes('hidden'), 'the panel says it is hidden');
         button('Show all').click();
         ctx.eq(vis.isVisible(t.nodes.b), true, 'Show all shows it');
+        selection.set(['b']);
+        vis.hide(['b']); // hidden by something else (the eye in the tree) while it is selected
+        ctx.assert(readPanel(host).title === 'b' && host.querySelector('.info-sub').textContent.includes('hidden'), 'the panel says it is hidden');
+        vis.showAll();
         selection.set(['a']);
         button('Isolate').click();
         ctx.eq(vis.isVisible(t.nodes.a), true, 'Isolate keeps the selected object');
@@ -230,6 +235,121 @@ export const tests = [
         await until(() => selection.size === 1, 'the click on a, with the newer handler gone');
         ctx.eq(taken, 1, 'the handler that was taken off hears nothing');
       } finally { t.env.done(); }
+    },
+  },
+  {
+    name: 'select: the click is turned into picture pixels by the size of the canvas on the page, wherever it is (a canvas at half size, away from 0, 0, picks the object under the pointer)',
+    break: 'pick-ignores-canvas-scale',
+    rule: async (ctx) => {
+      const rect = { left: 100, top: 50, width: W / 2, height: H / 2 };
+      const t = await open(ctx, { rect });
+      try {
+        const { selection, click, at } = t;
+        const p = canvasPoint({ width: W, height: H, getBoundingClientRect: () => rect }, 100 + 64, 50 + 48);
+        ctx.eq(`${p.x},${p.y}`, '128,96', 'the middle of the canvas on the page is the middle of the picture');
+        const page = (name) => ({ x: rect.left + at(name).x * rect.width / W, y: rect.top + at(name).y * rect.height / H });
+        click(page('a'));
+        await until(() => selection.size === 1, 'the click on a, in the canvas at half size');
+        ctx.eq(keysOf(selection), '["a"]', 'a click on the face of a picks a');
+        click(page('b'));
+        await until(() => selection.has('b'), 'the click on b');
+        ctx.eq(keysOf(selection), '["b"]', 'and one on b picks b');
+        ctx.eq(t.picker.stats().errors, 0, 'no pick failed');
+      } finally { t.env.done(); }
+    },
+  },
+  {
+    name: 'select: Frame brings the mode buttons up to date through the mode bar (the camera mode may change when the view is framed)',
+    break: 'frame-skips-mode-bar',
+    rule: async (ctx) => {
+      const t = await open(ctx);
+      try {
+        const { selection, host, pctx } = t;
+        let updates = 0;
+        pctx.modeBar = { update: () => { updates++; } };
+        selection.set(['a']);
+        [...host.querySelectorAll('button')].find((b) => b.textContent === 'Frame').click();
+        ctx.eq(updates, 1, 'the mode bar was told once');
+        ctx.assert(Math.hypot(t.env.frame.flycam.pivot[0] + 1.5, t.env.frame.flycam.pivot[1], t.env.frame.flycam.pivot[2]) < 1e-6, 'and the view was framed on a');
+      } finally { t.env.done(); }
+    },
+  },
+  {
+    name: 'select: H hides the selected objects and deselects them (the Info tab goes back to its empty page), Alt+H shows all, Shift+H hides everything but the selection and keeps it selected',
+    break: 'hide-keeps-selection',
+    rule: async (ctx) => {
+      const t = await open(ctx);
+      try {
+        const { selection, keys, host, env } = t;
+        const vis = visibilityOf(env.frame);
+        const press = (code, init = {}) => keys.key({ code, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, ...init });
+        selection.set(['a']);
+        ctx.eq(readPanel(host).title, 'a', 'a is selected and shown on the panel');
+        press('KeyH');
+        ctx.eq(vis.isVisible(t.nodes.a), false, 'H hides a');
+        ctx.eq(vis.isVisible(t.nodes.b), true, 'and only a');
+        ctx.eq(selection.size, 0, 'and a is not selected any more');
+        ctx.eq(readPanel(host).empty, true, 'the panel is empty');
+        press('KeyH', { altKey: true });
+        ctx.eq(vis.isVisible(t.nodes.a), true, 'Alt+H shows it again');
+        selection.set(['a']);
+        press('KeyH', { shiftKey: true });
+        ctx.eq(vis.isVisible(t.nodes.a), true, 'Shift+H keeps the selected object');
+        ctx.eq(vis.isVisible(t.nodes.b), false, 'and hides the other');
+        ctx.eq(keysOf(selection), '["a"]', 'a stays selected');
+        press('KeyH', { altKey: true });
+        ctx.eq(vis.hiddenKeys().length, 0, 'Alt+H shows everything');
+      } finally { t.env.done(); }
+    },
+  },
+  {
+    name: 'select: the point that was clicked is dropped when a new version of the file or a new file is shown (the Info tab does not show a point of the old picture)',
+    break: 'pick-kept-over-swap',
+    rule: async (ctx) => {
+      const t = await open(ctx);
+      try {
+        const { selection, click, at, host, env } = t;
+        click(at('a'));
+        await until(() => selection.size === 1, 'the click on a');
+        ctx.assert('Clicked point' in readPanel(host).rows, 'the panel shows the clicked point');
+        const p = await loadGlb(scene().bytes, { readBin: true });
+        await env.frame.reload(p.model, p.bin);
+        ctx.eq(selection.keys().join(), 'a', 'a is still selected in the new version');
+        ctx.eq(readPanel(host).title, 'a', 'and shown');
+        ctx.assert(!('Clicked point' in readPanel(host).rows), 'but the point that was clicked in the old picture is gone');
+        ctx.assert(!('Distance' in readPanel(host).rows), 'and so is its distance');
+        selection.set(['b']);
+        selection.set(['a']);
+        ctx.assert(!('Clicked point' in readPanel(host).rows), 'it does not come back with the selection');
+      } finally { t.env.done(); }
+    },
+  },
+  {
+    name: 'select: Copy key says so only when the copy worked: the fallback is checked by what the browser answers, and a refused copy says it was not allowed',
+    break: 'copy-result-ignored',
+    rule: async (ctx) => {
+      const t = await open(ctx);
+      const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      const exec = document.execCommand;
+      try {
+        const { selection, host } = t;
+        selection.set(['a']);
+        const note = () => host.querySelector('.info-note').textContent;
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('no')) }, configurable: true }); // the clipboard API refuses: the fallback runs
+        document.execCommand = () => false; // and the browser refuses it too (it answers false and does not throw)
+        const button = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Copy key');
+        button.click();
+        await until(() => note() !== '', 'a note after Copy key');
+        ctx.eq(note(), 'The browser did not allow copying.', 'a refused copy says so');
+        document.execCommand = () => true;
+        button.click();
+        await until(() => note() === 'Key copied.', 'the note of the second Copy key');
+        ctx.eq(note(), 'Key copied.', 'a copy that worked says so');
+      } finally {
+        document.execCommand = exec;
+        if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard); else delete navigator.clipboard;
+        t.env.done();
+      }
     },
   },
 ];

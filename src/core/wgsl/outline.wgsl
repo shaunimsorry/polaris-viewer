@@ -12,10 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The selection outline (view modes design, section 6.2), two passes after the renderer's last pass, each with its own module. The file is cut
+// The selection outline (view modes design, section 6.2), three passes after the renderer's last pass, each with its own module. The file is cut
 // into the sections below by the "// #section" lines (src/core/shadertext.js `section`).
 //
-//   mask   the selected work items, listed on the CPU, are drawn into a one-sample r8unorm mask. A fragment writes a level that says
+//   keep   a compute pass, one thread per work item the CPU listed for the selection: it keeps the ones whose node box is in the view frustum
+//          (the test of cull.wgsl) and whose node and item are shown, writes them to a second list (in the order of the first within each chunk of
+//          64, a chunk placed by one atomic add: the geometry of neighbouring work items is neighbours in memory, and the mask's vertex fetches like
+//          that; the order otherwise does not matter, the mask blends with "max") and counts them in the instance count of an indirect draw. The entries of the lists are the work item index, and
+//          the top bit says the work item belongs to the active object. The module is the section `types` of scene.wgsl followed by this one.
+//   mask   the kept work items are drawn into a one-sample r8unorm mask. A fragment writes a level that says
 //          whether it is the active object (the one selected last) or another selected object, and whether it is in front of what the
 //          renderer drew (a manual depth test against sample 0 of the stored depth, which may be multisampled; the type of the
 //          texture is the text DEPTH_TEXTURE, set by outline.js) or behind it. The blend is "max", so a visible fragment beats a hidden
@@ -27,6 +32,7 @@
 
 // #section mask
 const OUTLINE_SKIP_DEPTH: u32 = 1u;   // flag: no depth test (planted break `outline-ignores-depth`)
+const OUTLINE_ACTIVE_BIT: u32 = 0x80000000u; // in an entry of the list: the work item belongs to the active object
 
 // the levels written to the mask: 0 is nothing; the edge pass reads them back with the same numbers
 const LEVEL_HIDDEN_OTHER: f32 = 0.1;
@@ -34,10 +40,10 @@ const LEVEL_HIDDEN_ACTIVE: f32 = 0.25;
 const LEVEL_VISIBLE_OTHER: f32 = 0.6;
 const LEVEL_VISIBLE_ACTIVE: f32 = 1.0;
 
-struct OutlineParams { activeFrom: u32, flags: u32, pad0: u32, pad1: u32 }
+struct OutlineParams { count: u32, flags: u32, pad0: u32, pad1: u32 }
 
-@group(2) @binding(0) var<storage, read> list: array<u32>;       // the work items to draw
-@group(2) @binding(1) var<uniform> params: OutlineParams;        // activeFrom: the first instance that belongs to the active object
+@group(2) @binding(0) var<storage, read> list: array<u32>;       // the work items to draw (the ones the keep pass kept), the active ones tagged
+@group(2) @binding(1) var<uniform> params: OutlineParams;        // flags: OUTLINE_SKIP_DEPTH
 @group(2) @binding(2) var sceneDepth: DEPTH_TEXTURE;             // what the renderer left in the depth buffer (reversed: 1 near, 0 far)
 
 struct VOut {
@@ -50,10 +56,11 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
   var o: VOut;
   o.pos = vec4f(2.0, 2.0, 2.0, 1.0); // outside the clip volume: the triangle is dropped (a hidden node is dropped by clusterVertex)
   o.isActive = 0u;
-  let cv = clusterVertex(list[ii], vi);
+  let entry = list[ii];
+  let cv = clusterVertex(entry & ~OUTLINE_ACTIVE_BIT, vi);
   if (!cv.ok) { return o; }
   o.pos = frame.vp * vec4f(cv.rel, 1.0);
-  o.isActive = select(0u, 1u, ii >= params.activeFrom);
+  o.isActive = select(0u, 1u, (entry & OUTLINE_ACTIVE_BIT) != 0u);
   return o;
 }
 
@@ -67,6 +74,68 @@ fn fs(i: VOut) -> @location(0) f32 {
   if ((params.flags & OUTLINE_SKIP_DEPTH) != 0u) { visible = true; }
   if (i.isActive == 1u) { return select(LEVEL_HIDDEN_ACTIVE, LEVEL_VISIBLE_ACTIVE, visible); }
   return select(LEVEL_HIDDEN_OTHER, LEVEL_VISIBLE_OTHER, visible);
+}
+
+// #section keep
+const OUTLINE_ACTIVE_BIT: u32 = 0x80000000u;   // in an entry of the lists: the work item belongs to the active object
+const OUTLINE_NO_CULL: u32 = 2u;               // flag: keep everything that is listed (planted break `outline-cull-off`)
+
+struct OutlineParams { count: u32, flags: u32, pad0: u32, pad1: u32 }
+
+@group(0) @binding(0) var<storage, read> work: array<vec2u>;
+@group(0) @binding(1) var<storage, read> clusters: array<Cluster>;
+@group(0) @binding(2) var<storage, read> items: array<Item>;
+@group(0) @binding(3) var<storage, read> nodes: array<Node>;
+@group(1) @binding(0) var<uniform> frame: Frame;
+@group(2) @binding(0) var<storage, read> listed: array<u32>;           // the work items the CPU listed, the active ones tagged
+@group(2) @binding(1) var<uniform> params: OutlineParams;              // count: how many are listed
+@group(2) @binding(2) var<storage, read_write> kept: array<u32>;       // the ones that pass: the order of the list inside each chunk of 64
+@group(2) @binding(3) var<storage, read_write> args: array<atomic<u32>, 4>;   // drawIndirect: vertex count (set by the CPU), instance count (counted here), 0, 0
+
+/** True when the box (local space) of the node is not entirely outside one frustum plane. The test of `boxInFrustum` in cull.wgsl. */
+fn boxInFrustum(mn: vec3f, mx: vec3f, nd: Node) -> bool {
+  var outside = 31u; // bit i stays set while every corner so far is outside plane i
+  for (var k = 0u; k < 8u; k++) {
+    let corner = select(mn, mx, vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u));
+    let rel = worldOf(nd, corner) - frame.eyeHi.xyz - frame.eyeLo.xyz;
+    for (var i = 0u; i < 5u; i++) {
+      let pl = frame.planes[i];
+      if (dot(pl.xyz, rel) + pl.w >= 0.0) { outside = outside & ~(1u << i); }
+    }
+  }
+  return outside == 0u;
+}
+
+var<workgroup> passes: array<u32, 64>;   // 1 where the thread's work item is kept
+var<workgroup> chunkBase: u32;
+
+@compute @workgroup_size(64)
+fn keep(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let i = gid.x;
+  var entry = 0u;
+  var keepIt = 0u;
+  if (i < params.count) {
+    entry = listed[i];
+    let wi = work[entry & ~OUTLINE_ACTIVE_BIT];
+    let c = clusters[wi.x];
+    let item = items[wi.y];
+    let nd = nodes[item.node];
+    let shown = (nd.flags & NODE_VISIBLE) != 0u && (item.flags & ITEM_VISIBLE) != 0u;
+    if (c.tri > 0u && shown && ((params.flags & OUTLINE_NO_CULL) != 0u || boxInFrustum(c.mn, c.mx, nd))) { keepIt = 1u; }
+  }
+  passes[li] = keepIt;
+  workgroupBarrier();
+  // the ones that pass keep their order inside the chunk of 64 (the order of the work items is the order of the geometry in memory, which the
+  // mask's vertex fetches like), and a chunk is placed by one atomic add of the number that passed in it
+  var rank = 0u;
+  var total = 0u;
+  for (var j = 0u; j < 64u; j++) {
+    total += passes[j];
+    if (j < li) { rank += passes[j]; }
+  }
+  if (li == 0u && total > 0u) { chunkBase = atomicAdd(&args[1], total); }
+  workgroupBarrier();
+  if (keepIt == 1u) { kept[chunkBase + rank] = entry; }
 }
 
 // #section edge

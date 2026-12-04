@@ -25,6 +25,7 @@
 //   panels           the containers: `panels.measure.on` (is Measure on), `panels.tree`, `panels.side`; each with `on`, `set(on)`, `toggle()`
 //   picker           the pick core's picker, or null until the page has one
 //   selection        the selection set, or null until the page has one
+//   notice(text)     a line in the page's warning box (each text once): what a panel says when something it needs is not available
 //   onFrame(fn)      `fn(stats)` after every frame drawn; returns the function that stops it. Any number of listeners
 //   beforeMode(fn)   `fn({ from, to })` runs before the camera mode changes, whichever way it was chosen (a key, a button, a panel).
 //                    It may be async, and may move the eye first (Walk and Drive entering at the ground under the screen centre);
@@ -91,15 +92,16 @@ export function createHooks(frame, { report = (e) => console.error(e) } = {}) {
 
 /**
  * The context the panel modules are mounted with.
- * @param {object} parts `{ frame, keys, input, modeBar, panels, hooks }`: `hooks` is what `createHooks` made, `panels` the containers
+ * @param {object} parts `{ frame, keys, input, modeBar, panels, hooks, notice }`: `hooks` is what `createHooks` made, `panels` the containers, `notice` the page's function
+ * that adds a line to its warning box (a function that does nothing when the page gives none)
  * @returns {object} the context
  */
-export function createPanelContext({ frame, keys, input, modeBar, panels, hooks }) {
+export function createPanelContext({ frame, keys, input, modeBar, panels, hooks, notice = () => {} }) {
   return {
     frame,
     keys,
     input,
-    ...(isBroken('panel-context-incomplete') ? {} : { modeBar, panels }), // planted break: the mode bar and the containers are not handed on
+    ...(isBroken('panel-context-incomplete') ? {} : { modeBar, panels, notice }), // planted break: the mode bar, the containers and the notice function are not handed on
     picker: null, // the pick core's picker: the page sets it when it has one
     selection: null, // the selection set: the same
     onFrame: hooks.onFrame,

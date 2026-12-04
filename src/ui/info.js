@@ -14,7 +14,7 @@
 
 // The Info tab of the right panel (N): the selected object's name, path, key, materials with a swatch, extras as a table, triangles, box size,
 // the point that was clicked and its distance from the eye, and the buttons Hide, Isolate, Frame, Copy key (and Show all). The container is
-// `#info` in index.html; this fills it.
+// `#info` in index.html, which also holds the styles; this fills it.
 //
 // Mounting the tab also wires what makes a selection: the click handlers (src/ui/select.js) and the outline pass (src/core/outline.js), both of
 // which work with the right panel closed. The buttons call the registry's actions `object.hide`, `object.isolate` and `object.showAll`.
@@ -25,31 +25,7 @@ import { keyIndex } from '../core/selection.js';
 import { visibilityOf } from '../core/visibility.js';
 import { isBroken } from '../core/testhooks.js';
 import { frameKeys, wireSelect } from './select.js';
-
-const STYLE_ID = 'polaris-info-style';
-const CSS = `
-.polaris-info .info-empty { color: var(--dim); }
-.polaris-info h3 { margin: 2px 0 2px; font-size: 14px; overflow-wrap: anywhere; }
-.polaris-info .info-sub { color: var(--dim); margin: 0 0 6px; }
-.polaris-info dl { margin: 6px 0; display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; }
-.polaris-info dt { color: var(--dim); }
-.polaris-info dd { margin: 0; overflow-wrap: anywhere; }
-.polaris-info .swatch { display: inline-block; width: 11px; height: 11px; border: 1px solid var(--line); border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
-.polaris-info h4 { margin: 10px 0 3px; font-size: 13px; }
-.polaris-info table.extras { border-collapse: collapse; width: 100%; }
-.polaris-info table.extras th, .polaris-info table.extras td { text-align: left; vertical-align: top; padding: 1px 8px 1px 0; overflow-wrap: anywhere; }
-.polaris-info table.extras th { color: var(--dim); font-weight: normal; white-space: nowrap; }
-.polaris-info .info-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.polaris-info .info-note { color: var(--dim); margin-top: 6px; min-height: 1.4em; }
-`;
-
-function ensureStyle(doc) {
-  if (doc.getElementById(STYLE_ID)) return;
-  const s = doc.createElement('style');
-  s.id = STYLE_ID;
-  s.textContent = CSS;
-  doc.head.append(s);
-}
+import { make as makeIn } from './dom.js';
 
 /** A number in metres for the panel: three decimals, trailing zeros dropped. */
 const metres = (v) => `${Number(v.toFixed(Math.abs(v) >= 1000 ? 1 : 3))}`;
@@ -75,12 +51,11 @@ export function extrasRows(extras) {
  */
 export function mountInfo(el, ctx) {
   const doc = el.ownerDocument;
-  ensureStyle(doc);
   el.classList.add('polaris-info');
   const frame = ctx.frame;
   const keys = ctx.keys;
   const selection = ctx.selection;
-  const make = (tag, props = {}, ...kids) => { const n = doc.createElement(tag); Object.assign(n, props); n.append(...kids); return n; };
+  const make = (tag, props, ...kids) => makeIn(doc, tag, props, ...kids);
 
   const select = wireSelect(ctx, { onPick: () => refresh() });
   let outline = null;
@@ -144,7 +119,9 @@ export function mountInfo(el, ctx) {
       t.style.opacity = '0';
       doc.body.append(t);
       t.select();
-      try { doc.execCommand('copy'); done(); } catch { showNote('The browser did not allow copying.'); }
+      let ok = false;
+      try { ok = doc.execCommand('copy'); } catch { ok = false; } // (it answers false, and does not throw, when the browser refused)
+      if (ok || isBroken('copy-result-ignored')) done(); else showNote('The browser did not allow copying.'); // planted break: the answer is not looked at
       t.remove();
     };
     const clip = typeof navigator !== 'undefined' ? navigator.clipboard : null;
@@ -215,7 +192,12 @@ export function mountInfo(el, ctx) {
     for (const [k, v] of rows) extrasTable.append(make('tr', {}, make('th', { textContent: k, scope: 'row' }), make('td', { textContent: v })));
   }
 
-  const offs = [frame.on('selection', refresh), frame.on('swap', refresh), frame.on('visibility', refresh)];
+  let visibilityRefreshes = 0;
+  const offs = [
+    frame.on('selection', refresh),
+    frame.on('swap', refresh),
+    vis.onChange(() => { visibilityRefreshes++; refresh(); }), // once for a whole Hide all or Isolate, however many nodes it changed
+  ];
   if (typeof ctx.onFrame === 'function') offs.push(ctx.onFrame(updateDistance));
   refresh();
   if (!selection) empty.textContent = 'Selecting objects needs the page to have a selection: not available here.';
@@ -224,6 +206,7 @@ export function mountInfo(el, ctx) {
     refresh,
     outline,
     select,
+    stats: () => ({ visibilityRefreshes }),
     dispose() {
       disposed = true;
       for (const off of offs) off();

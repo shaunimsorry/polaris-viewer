@@ -63,8 +63,12 @@ function keyRows() {
     key(`Numpad${i + 1}`, `camera.${m}`, 'Camera', CAMERA_TEXT[m], { pending: true });
   });
   key('Home', 'view.home', 'Camera', 'Back to the start view');
-  key('KeyH', 'view.home', 'Camera', 'Back to the start view', { pending: true }); // H is still to be decided
   key('KeyF', 'view.frame', 'Camera', 'Frame the selection, or everything when nothing is selected');
+
+  // what is shown (the owner's answer to D1: H hides the selection, Alt+H shows all, Shift+H isolates it)
+  key('KeyH', 'object.hide', 'Objects', 'Hide the selected objects (and deselect them)', { shift: false, alt: false });
+  key('KeyH', 'object.showAll', 'Objects', 'Show all objects', { alt: true, shift: false });
+  key('KeyH', 'object.isolate', 'Objects', 'Hide everything except the selected objects', { shift: true, alt: false });
 
   key('KeyZ', 'mode.next', 'View modes', 'Next view mode: Flat, Solid, Lit, Material (the ones that exist)', { shift: false });
   key('KeyZ', 'mode.wire', 'View modes', 'Wire on and off', { shift: true });
@@ -96,9 +100,9 @@ export const BINDINGS = Object.freeze([...keyRows(), ...pointerRows()].map((r) =
 /** The table the registry starts from: the table, with the rows that were pending made over by the planted break. */
 function defaultBindings() {
   if (!isBroken('pending-key-changed')) return BINDINGS;
-  // planted break: an owner's answer reached the table too early (H hides, the numpad chooses views), and the old meaning is gone
+  // planted break: an owner's answer reached the table too early (the numpad chooses views), and H has its old meaning back
   return BINDINGS.map((r) => {
-    if (r.pending && r.code === 'KeyH') return { ...r, action: 'selection.hide' };
+    if (r.code === 'KeyH' && !r.alt && !r.shift) return { ...r, action: 'view.home' }; // (the old meaning of H)
     if (r.pending && /^Numpad/.test(r.code)) return { ...r, action: `view.numpad${r.code.slice(6)}` };
     return r;
   });

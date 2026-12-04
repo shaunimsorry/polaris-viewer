@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // The registry of keys and mouse routes (src/ui/keys.js): every row of the table reaches its handler and is on the
-// Help panel, the rows that are still to be decided keep their old meaning, and Z and Shift+Z step through the view modes.
+// Help panel, H hides the selection (Alt+H shows all, Shift+H isolates) while Home goes to the start view, the rows that are still to be decided keep
+// their old meaning, and Z and Shift+Z step through the view modes.
 
 import { wireInput } from '../src/platform/input.js';
 import { BINDINGS, createKeys, findConflicts, rowLabel, wireCameraKeys } from '../src/ui/keys.js';
@@ -141,17 +142,24 @@ export const tests = [
     },
   },
   {
-    name: 'keys: the rows that are still to be decided keep what they did before the table: H and Home go to the start view, Numpad 1 to 4 choose the camera modes',
+    name: 'keys: H hides the selection, Alt+H shows all, Shift+H isolates it, and Home goes to the start view (H does not); the rows still to be decided keep what they did before the table: Numpad 1 to 4 choose the camera modes',
     break: 'pending-key-changed',
     rule: async (ctx) => {
       const pending = BINDINGS.filter((x) => x.pending).map((x) => x.code).sort();
-      ctx.eq(pending.join(), 'KeyH,Numpad1,Numpad2,Numpad3,Numpad4', 'the table marks exactly these rows as pending');
+      ctx.eq(pending.join(), 'Numpad1,Numpad2,Numpad3,Numpad4', 'the table marks exactly these rows as pending');
       const r = rig();
       try {
+        const objects = [];
+        for (const action of ['object.hide', 'object.showAll', 'object.isolate']) r.keys.on(action, () => objects.push(action));
         r.press('KeyH');
-        r.press('Home');
+        r.press('KeyH', { altKey: true });
         r.press('KeyH', { shiftKey: true });
-        ctx.eq(r.calls.homes, 3, 'H, Home and Shift+H go to the start view');
+        ctx.eq(objects.join(), 'object.hide,object.showAll,object.isolate', 'H, Alt+H and Shift+H are Hide, Show all and Isolate');
+        r.press('KeyH', { ctrlKey: true });
+        ctx.eq(objects.length, 3, 'Ctrl+H is none of them');
+        ctx.eq(r.calls.homes, 0, 'and none of them goes to the start view');
+        r.press('Home');
+        ctx.eq(r.calls.homes, 1, 'Home goes to the start view');
         for (const [code, mode] of [['Numpad1', 'orbit'], ['Numpad2', 'walk'], ['Numpad3', 'drive'], ['Numpad4', 'free']]) {
           r.press(code);
           ctx.eq(r.calls.modes[r.calls.modes.length - 1], mode, `${code} chooses ${mode}`);

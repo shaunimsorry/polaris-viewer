@@ -19,9 +19,11 @@ import { makeFrame, openBytes, readPixels, diffPictures, showMode } from './lib/
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData } from './lib/synth.js';
 import { createSelection } from '../src/core/selection.js';
-import { createOutline, outlineWork, screenRect, workRanges } from '../src/core/outline.js';
+import { createOutline, outlineWork, screenRect, workRanges, MAX_OUTLINE_WORK } from '../src/core/outline.js';
+import { loadGlb } from '../src/core/gltf.js';
 import { visibilityOf } from '../src/core/visibility.js';
 import { keyIndex } from '../src/core/selection.js';
+import { boxOfNodes } from '../src/core/objects.js';
 import { createWireRenderer, createWireFlatRenderer, WIRE_WGSL } from '../src/render/wire/index.js';
 import { createDebugRenderer, DEBUG_WGSL, DEBUG_VIEWS } from '../src/render/debug/index.js';
 
@@ -41,26 +43,43 @@ function quad(hx, hy) {
 }
 
 /** Two boxes ('target' red at the origin, 'other' green two and a half metres to the right), 'wall' (blue, 3 x 3 m, 2 m in front of the target) and 'backdrop' (grey, 4 m behind). */
-function scene() {
+function scene(order = ['target', 'other', 'wall', 'backdrop']) {
   const w = new GlbWriter();
   const box = boxData();
   const names = {};
   const list = [];
   const add = (name, mesh, translation) => { names[name] = w.node({ name, mesh, translation }); list.push(names[name]); };
-  add('target', addMesh(w, box, { material: material(w, [0.9, 0.1, 0.1]) }), [0, 0, 0]);
-  add('other', addMesh(w, box, { material: material(w, [0.1, 0.8, 0.2]) }), [2.5, 0, 0]);
-  add('wall', addMesh(w, quad(1.5, 1.5), { material: material(w, [0.15, 0.25, 0.9]) }), [0, 0, 2]);
-  add('backdrop', addMesh(w, quad(10, 10), { material: material(w, [0.55, 0.55, 0.55]) }), [0, 0, -4]);
+  const parts = {
+    target: () => add('target', addMesh(w, box, { material: material(w, [0.9, 0.1, 0.1]) }), [0, 0, 0]),
+    other: () => add('other', addMesh(w, box, { material: material(w, [0.1, 0.8, 0.2]) }), [2.5, 0, 0]),
+    wall: () => add('wall', addMesh(w, quad(1.5, 1.5), { material: material(w, [0.15, 0.25, 0.9]) }), [0, 0, 2]),
+    backdrop: () => add('backdrop', addMesh(w, quad(10, 10), { material: material(w, [0.55, 0.55, 0.55]) }), [0, 0, -4]),
+  };
+  for (const name of order) parts[name](); // (the order the nodes are in changes the numbers of the nodes and of the work items)
   w.scene(list);
   return { bytes: w.build(), nodes: names };
+}
+
+let big = null;
+/** A group 'group' of 140,000 boxes (more work items than the outline lists) and a box 'lone' beside it. */
+function bigFile() {
+  if (big) return big;
+  const w = new GlbWriter();
+  const mesh = addMesh(w, boxData(), { material: material(w, [0.7, 0.6, 0.3]) });
+  const kids = [];
+  for (let i = 0; i < 140000; i++) kids.push(w.node({ mesh, translation: [(i % 400) * 1.5, 0, Math.floor(i / 400) * 1.5] }));
+  const group = w.node({ name: 'group', children: kids });
+  const lone = w.node({ name: 'lone', mesh, translation: [0, 0, 8] });
+  w.scene([group, lone]);
+  big = { bytes: w.build(), nodes: { group, lone } };
+  return big;
 }
 
 const CONFIGS = [{ msaa: 4, occlusion: true }, { msaa: 1, occlusion: false }];
 
 /** A frame with the scene open, looking at the boxes from 4 m, and a function that draws one picture and reads it back. */
-async function open(ctx, config, more = {}) {
+async function open(ctx, config, more = {}, file = scene()) {
   const env = await makeFrame(ctx, { width: W, height: H, ...config, ...more });
-  const file = scene();
   await openBytes(env.frame, file.bytes);
   env.frame.camera.setLookFrom([0, 0, 4], [0, 0, -1]);
   env.nodes = file.nodes;
@@ -257,7 +276,6 @@ export const tests = [
           ctx.assert(d.length > 100, `${mode}: the outline changed pixels (${d.length})`);
           ctx.assert(d.every((p) => outside(p, redBox) <= 4), `${mode}: only round the target (farthest ${Math.max(...d.map((p) => outside(p, redBox)))})`);
           ctx.assert(median(d.map((p) => alphaOf(p, ACTIVE))) > 0.9, `${mode}: at full strength where the object is in front (${median(d.map((p) => alphaOf(p, ACTIVE))).toFixed(2)})`);
-          if (mode === 'wire') continue; // the wall is lines only here: it hides nothing
           sel.clear();
           vis.show('wall');
           const walled = await env.draw();
@@ -273,7 +291,7 @@ export const tests = [
     },
   },
   {
-    name: 'outline: the edge pass is limited to the rectangle the selected objects can cover (their box, projected, widened by the reach of the line), which holds the whole line; a box that reaches the eye is not limited',
+    name: 'outline: the edge pass is limited to the rectangle the selected objects can cover (their box, projected, widened by the reach of the line), which holds the whole line; a box that reaches the eye is limited to the part in front of the near plane',
     break: 'outline-scissor-ignored',
     rule: async (ctx) => {
       const env = await open(ctx, CONFIGS[0]);
@@ -289,10 +307,160 @@ export const tests = [
         ctx.assert(r !== null, 'a box in view has a rectangle');
         ctx.assert(r.width < W / 2 && r.height < H / 2, `and it is small (${JSON.stringify(r)})`);
         ctx.assert(r.x <= redBox.x0 - 2 && r.y <= redBox.y0 - 2 && r.x + r.width >= redBox.x1 + 3 && r.y + r.height >= redBox.y1 + 3, `it holds the box with the reach of the line (${JSON.stringify(r)} for ${JSON.stringify(redBox)})`);
-        ctx.eq(screenRect({ min: [-1, -1, 3], max: [1, 1, 6] }, f.camera, size), null, 'a box that reaches behind the eye is not limited');
+        const across = screenRect({ min: [-1, -1, 3], max: [1, 1, 6] }, f.camera, size);
+        ctx.assert(across !== null, 'a box that reaches behind the eye has a rectangle too: that of the part in front of the near plane');
+        const behind = screenRect({ min: [-1, -1, 5], max: [1, 1, 6] }, f.camera, size);
+        ctx.assert(behind && behind.width <= 1 && behind.height <= 1, `a box wholly behind the eye covers nothing (${JSON.stringify(behind)})`);
         ctx.eq(screenRect(null, f.camera, size), null, 'no box, no limit');
         const away = screenRect({ min: [500, 0, -10], max: [501, 1, -9] }, f.camera, size);
         ctx.assert(away && away.width <= 1 && away.height <= 1, `a box far off to the side is no area on the picture (${JSON.stringify(away)})`);
+        // the target, with the eye 1 m to its right and 0.3 m in front of the middle of it: the box crosses the plane of the eye, and what is in front of that
+        // plane is a strip along the left of the picture. The rectangle is that strip, and holds every pixel of the line
+        f.camera.setLookFrom([1, 0, 0.3], [0, 0, -1]);
+        const sel = createSelection(f);
+        const outline = createOutline(f, sel);
+        await outline.ready;
+        const plain = await env.draw();
+        sel.set(['target']);
+        const lit = await env.draw();
+        const d = changed(plain, lit);
+        ctx.assert(d.length > 20, `a box that crosses the eye plane still has an outline (${d.length} pixels)`);
+        const rect = screenRect(boxOfNodes(f.scene, [f.scene.graph.order.find((i) => f.scene.model.nodes[i].name === 'target')]), f.camera, size);
+        ctx.assert(rect !== null && rect.width < W / 2, `and the edge pass is limited to a strip (${JSON.stringify(rect)})`);
+        ctx.assert(d.every((p) => p.x >= rect.x && p.x < rect.x + rect.width && p.y >= rect.y && p.y < rect.y + rect.height), 'which holds every pixel that changed');
+        outline.dispose();
+        sel.dispose();
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'outline: a selection of more than 131,072 work items is listed up to the cap, the active object in full and the others after it, and stats() says it was cut',
+    break: 'outline-cap-ignored',
+    rule: async (ctx) => {
+      const env = await open(ctx, CONFIGS[0], {}, bigFile());
+      try {
+        const f = env.frame;
+        const scn = f.scene;
+        const idx = keyIndex(scn);
+        ctx.eq(MAX_OUTLINE_WORK, 131072, 'the cap is 131,072 work items');
+        const everything = outlineWork(scn, [], idx.get('group'));
+        ctx.eq(everything.total, 140000, 'the group is 140,000 work items');
+        ctx.eq(everything.list.length, MAX_OUTLINE_WORK, 'of which the list holds the cap');
+        ctx.eq(everything.activeFrom, 0, 'all of them the active object\'s');
+        const both = outlineWork(scn, [idx.get('lone')], idx.get('group'));
+        ctx.eq(both.list.length, MAX_OUTLINE_WORK, 'with another object selected too the list is still the cap');
+        ctx.eq(both.activeFrom, 0, 'and the active group takes all of it, so the other object is left out');
+        const sel = createSelection(f);
+        const outline = createOutline(f, sel);
+        await outline.ready;
+        sel.set(['lone', 'group']);
+        await env.draw();
+        const stats = outline.stats();
+        ctx.eq(stats.workItems, MAX_OUTLINE_WORK, 'the outline holds the cap');
+        ctx.eq(stats.truncated, true, 'and says it was cut');
+        sel.set(['lone']);
+        await env.draw();
+        ctx.eq(outline.stats().truncated, false, 'a small selection is not cut');
+        ctx.eq(outline.stats().workItems, 1, 'and is one work item');
+        outline.dispose();
+        sel.dispose();
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'outline: after a reload (a new version of the file with its nodes in another order) the outline is round the same selected object, not round whatever has its old work item numbers',
+    break: 'outline-cache-after-reload',
+    rule: async (ctx) => {
+      const env = await open(ctx, CONFIGS[0]);
+      try {
+        const f = env.frame;
+        const vis = visibilityOf(f);
+        const sel = createSelection(f);
+        const outline = createOutline(f, sel);
+        await outline.ready;
+        vis.hide('wall');
+        sel.set(['target']);
+        const before = await env.draw();
+        const redBox = boxOf(before, reddish);
+        ctx.assert(redBox, 'the target is seen');
+        const p = await loadGlb(scene(['backdrop', 'wall', 'other', 'target']).bytes, { readBin: true });
+        await f.reload(p.model, p.bin);
+        ctx.eq(sel.keys().join(), 'target', 'the target is still selected in the new version');
+        const lit = await env.draw();
+        sel.clear();
+        const plain = await env.draw();
+        const d = changed(plain, lit);
+        ctx.assert(d.length > 100, `the outline changed pixels after the reload (${d.length})`);
+        ctx.assert(d.every((q) => outside(q, redBox) <= 4), `every one of them is within 4 pixels of the target (farthest ${Math.max(...d.map((q) => outside(q, redBox)))})`);
+        ctx.assert(d.some((q) => q.x < redBox.x0) && d.some((q) => q.x > redBox.x1), 'and the line is round it');
+        outline.dispose();
+        sel.dispose();
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'outline: the cull pass keeps the listed work items that are in the view, and drops the ones outside it (the mask draws what is kept)',
+    break: 'outline-cull-off',
+    rule: async (ctx) => {
+      for (const config of CONFIGS) {
+        const at = `msaa ${config.msaa}`;
+        const env = await open(ctx, config);
+        try {
+          const f = env.frame;
+          const sel = createSelection(f);
+          const outline = createOutline(f, sel);
+          await outline.ready;
+          const kept = async () => { const asked = outline.keptCount(); await env.draw(); return asked; };
+          sel.set(['target', 'other']);
+          ctx.eq(await kept(), 2, `${at}: both boxes are in the view and are drawn`);
+          f.camera.setLookFrom([0, 0, 4], [-0.3, 0, -1]); // turned to the left: the box at the right is outside the view
+          ctx.eq(outline.stats().workItems, 2, `${at}: both are listed`);
+          ctx.eq(await kept(), 1, `${at}: one is drawn`);
+          f.camera.setLookFrom([0, 0, 4], [0, 0, 1]); // looking away from both
+          ctx.eq(await kept(), 0, `${at}: looking away, none is drawn`);
+          f.camera.setLookFrom([0, 0, 4], [0, 0, -1]);
+          ctx.eq(await kept(), 2, `${at}: and both are drawn again when they are in view`);
+          outline.dispose();
+          sel.dispose();
+        } finally { env.done(); }
+      }
+    },
+  },
+  {
+    name: 'outline: a selected node that is hidden is not listed and draws nothing (the picture is the plain one), and it is listed again when it is shown, with the selection unchanged',
+    break: 'outline-lists-hidden',
+    rule: async (ctx) => {
+      const env = await open(ctx, CONFIGS[0]);
+      try {
+        const f = env.frame;
+        const vis = visibilityOf(f);
+        const sel = createSelection(f);
+        const outline = createOutline(f, sel);
+        await outline.ready;
+        sel.set(['target']);
+        await env.draw();
+        ctx.eq(outline.stats().workItems, 1, 'the target is listed');
+        ctx.eq(outline.needsDepth(), true, 'and the pass asks for the depth');
+        vis.hide('target');
+        const hiddenLit = await env.draw();
+        ctx.eq(sel.size, 1, 'the target is still selected');
+        ctx.eq(outline.stats().workItems, 0, 'but nothing is listed');
+        ctx.eq(outline.needsDepth(), false, 'the pass does not ask for the depth');
+        sel.clear();
+        const plain = await env.draw();
+        ctx.eq(diffPictures(plain, hiddenLit, 0).max, 0, 'the picture is the plain one');
+        sel.set(['target']);
+        vis.show('target');
+        await env.draw();
+        ctx.eq(outline.stats().workItems, 1, 'it is listed again when it is shown');
+        // a group: what is hidden below a selected group is left out, the rest stays
+        const scn = f.scene;
+        const idx = keyIndex(scn);
+        ctx.eq(outlineWork(scn, [], idx.get('target')).list.length, 1, 'the work of a shown node');
+        vis.hide('target');
+        ctx.eq(outlineWork(scn, [], idx.get('target')).list.length, 0, 'and none of a hidden one');
+        outline.dispose();
+        sel.dispose();
       } finally { env.done(); }
     },
   },

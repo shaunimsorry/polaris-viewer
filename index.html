@@ -96,6 +96,39 @@ limitations under the License.
   .row { display: flex; justify-content: space-between; gap: 18px; }
   .row span:first-child { color: var(--dim); }
   .warn { color: var(--warn); }
+  /* the Objects panel (src/ui/tree.js) and the Info tab (src/ui/info.js): their colours are the tokens above and these */
+  :root { --accent: #6aa7ff; --hover: #2a2f38; --hover-strong: #3a414d; --selected: #2b4268; }
+  #tree { overflow: hidden; }
+  #tree h2 { height: 24px; line-height: 24px; margin: 2px 0 6px; }
+  #treeBody { height: calc(100% - 32px); }
+  .polaris-tree { display: flex; flex-direction: column; }
+  .polaris-tree .tree-search { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: inherit; flex: none; }
+  .polaris-tree .tree-search:focus-visible, .polaris-tree .tree-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .polaris-tree .tree-summary { color: var(--dim); margin: 4px 0; min-height: 1.4em; flex: none; }
+  .polaris-tree .tree-scroll { flex: 1 1 auto; min-height: 0; border: 1px solid var(--line); border-radius: 6px; }
+  .polaris-tree .tree-row { display: flex; align-items: center; gap: 4px; padding-right: 6px; white-space: nowrap; cursor: default; }
+  .polaris-tree .tree-row:hover { background: var(--hover); }
+  .polaris-tree .tree-row[aria-selected="true"] { background: var(--selected); }
+  .polaris-tree .tree-row[data-active="true"] { box-shadow: inset 0 0 0 1px var(--accent); }
+  .polaris-tree .tree-row[data-state="off"] .label, .polaris-tree .tree-row[data-state="off"] .count { opacity: 0.45; }
+  .polaris-tree .tree-row .twisty { width: 14px; text-align: center; color: var(--dim); flex: none; }
+  .polaris-tree .tree-row .eye { flex: none; width: 20px; height: 20px; line-height: 20px; text-align: center; color: var(--text); cursor: pointer; border-radius: 4px; }
+  .polaris-tree .tree-row .eye:hover { background: var(--hover-strong); }
+  .polaris-tree .tree-row .label { overflow: hidden; text-overflow: ellipsis; }
+  .polaris-tree .tree-row .count { color: var(--dim); flex: none; }
+  .polaris-info .info-empty { color: var(--dim); }
+  .polaris-info h3 { margin: 2px 0 2px; font-size: 14px; overflow-wrap: anywhere; }
+  .polaris-info .info-sub { color: var(--dim); margin: 0 0 6px; }
+  .polaris-info dl { margin: 6px 0; display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; }
+  .polaris-info dt { color: var(--dim); }
+  .polaris-info dd { margin: 0; overflow-wrap: anywhere; }
+  .polaris-info .swatch { display: inline-block; width: 11px; height: 11px; border: 1px solid var(--line); border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .polaris-info h4 { margin: 10px 0 3px; font-size: 13px; }
+  .polaris-info table.extras { border-collapse: collapse; width: 100%; }
+  .polaris-info table.extras th, .polaris-info table.extras td { text-align: left; vertical-align: top; padding: 1px 8px 1px 0; overflow-wrap: anywhere; }
+  .polaris-info table.extras th { color: var(--dim); font-weight: normal; white-space: nowrap; }
+  .polaris-info .info-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .polaris-info .info-note { color: var(--dim); margin-top: 6px; min-height: 1.4em; }
 </style>
 </head>
 <body>
@@ -104,7 +137,7 @@ limitations under the License.
   <button class="btn" id="openBtn" type="button" title="Open a GLB file. A file opened this way is watched: when you save it again, the new version appears at once.">Open GLB</button>
   <input id="file" type="file" accept=".glb,model/gltf-binary" hidden>
   <button class="btn" id="reopen" type="button" hidden title="Open the file you had open last time, and watch it again. The browser may ask you once to allow reading it."></button>
-  <button class="btn" id="home" type="button" title="Back to the start view (Home or H)">Home</button>
+  <button class="btn" id="home" type="button" title="Back to the start view (Home)">Home</button>
   <span class="modes" role="group" aria-label="Camera mode">
     <button class="btn" data-mode="orbit" type="button" aria-pressed="true" title="Drag to turn round the view, wheel to move in and out (key 1)">Orbit</button>
     <button class="btn" data-mode="walk" type="button" aria-pressed="false" title="Walk at 1.4 m/s, eye 1.6 m above the ground (key 2)">Walk</button>

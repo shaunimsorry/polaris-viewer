@@ -90,8 +90,9 @@ export const tests = [
         r.key('keydown', 'Digit3', { repeat: true });
         ctx.eq(r.calls.modes.length, 4, 'a held key does not repeat the choice');
         r.key('keydown', 'Home');
+        ctx.eq(r.calls.homes, 1, 'Home goes to the start view');
         r.key('keydown', 'KeyH');
-        ctx.eq(r.calls.homes, 2, 'Home and H go to the start view');
+        ctx.eq(r.calls.homes, 1, 'H is Hide now: it does not');
         // the mouse, captured: movement is handed over once
         r.doc.pointerLockElement = r.el;
         r.el.dispatchEvent(new PointerEvent('pointermove', { movementX: 7, movementY: -3, pointerId: 1 }));
@@ -164,14 +165,13 @@ export const tests = [
     },
   },
   {
-    name: 'input: every way to the orbit mode (the key 1, Home, H, the mode button and the Home button) gives the mouse capture back, and the other modes keep it',
+    name: 'input: every way to the orbit mode (the key 1, Home, the mode button and the Home button) gives the mouse capture back, and the other modes keep it',
     break: 'input-lock-kept-in-orbit',
     rule: async (ctx) => {
       const ways = [
         ['the key 1', (r) => r.key('keydown', 'Digit1')],
         ['the numpad 1', (r) => r.key('keydown', 'Numpad1')],
         ['Home', (r) => r.key('keydown', 'Home')],
-        ['H', (r) => r.key('keydown', 'KeyH')],
         ['the Orbit button', (r) => r.input.chooseMode('orbit')],
         ['the Home button', (r) => r.input.goHome()],
         ['opening a file', (r) => r.input.leaveLock()],

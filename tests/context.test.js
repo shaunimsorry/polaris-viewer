@@ -107,7 +107,7 @@ export const tests = [
     },
   },
   {
-    name: 'context: the panel context carries the frame, the keys, the input, the mode bar and the containers, the slots for the picker and the selection, and the two hooks',
+    name: 'context: the panel context carries the frame, the keys, the input, the mode bar and the containers, the notice function, the slots for the picker and the selection, and the two hooks',
     break: 'panel-context-incomplete',
     rule: async (ctx) => {
       const frame = fakeFrame();
@@ -115,8 +115,14 @@ export const tests = [
       try {
         const modeBar = { update() {} };
         const measure = { on: false };
-        const context = createPanelContext({ frame, keys: createKeys(), input: { release() {} }, modeBar, panels: { measure }, hooks });
+        const lines = [];
+        const notice = (text) => lines.push(text);
+        const context = createPanelContext({ frame, keys: createKeys(), input: { release() {} }, modeBar, panels: { measure }, hooks, notice });
         ctx.eq(context.frame, frame, 'frame');
+        ctx.eq(context.notice, notice, 'notice: the function of the page that adds a line to its warning box');
+        context.notice('hello');
+        ctx.eq(lines.join(), 'hello', 'and it is the one that was given');
+        ctx.eq(typeof createPanelContext({ frame, keys: createKeys(), input: {}, modeBar, panels: {}, hooks }).notice, 'function', 'a page that gives none still has a notice function (it does nothing)');
         ctx.assert(context.keys && typeof context.keys.on === 'function', 'keys');
         ctx.assert(context.input && typeof context.input.release === 'function', 'input');
         ctx.eq(context.modeBar, modeBar, 'the mode bar, whose update() brings its buttons up to date');
