@@ -66,14 +66,15 @@ function planeOfBoxes(cols, rows, plain = false) {
   return w.build();
 }
 
-export const tests = [
+/** The rules, run once with occlusion on and once with it off (the off run is the single-pass path: the fallback, and what the on-off pairs compare against). */
+const cases = [
   {
     name: 'cull: with 30,000 work items (several workgroups per scan thread) the lists equal the expected lists exactly',
     break: 'cull-scan-single-chunk',
-    rule: async (ctx) => {
+    rule: async (ctx, occlusion) => {
       const cols = 200;
       const rows = 150;
-      const env = await makeFrame(ctx); // 160 x 120
+      const env = await makeFrame(ctx, { occlusion }); // 160 x 120
       try {
         const { info } = await openBytes(env.frame, planeOfBoxes(cols, rows));
         ctx.eq(info.work, cols * rows, 'work items');
@@ -101,8 +102,8 @@ export const tests = [
   {
     name: 'cull: workgroups that a 2D dispatch starts past the last real one write nothing',
     break: 'cull-workgroup-guard-missing',
-    rule: async (ctx) => {
-      const env = await makeFrame(ctx);
+    rule: async (ctx, occlusion) => {
+      const env = await makeFrame(ctx, { occlusion });
       try {
         const culler = env.frame.culler;
         culler.dispatchWidth = 4; // 640 work items = 10 workgroups, dispatched as 4 x 3 = 12: two too many
@@ -126,8 +127,8 @@ export const tests = [
   {
     name: 'cull: the lists keep work items in ascending order, in every bucket',
     break: 'cull-compaction-reversed',
-    rule: async (ctx) => {
-      const env = await makeFrame(ctx);
+    rule: async (ctx, occlusion) => {
+      const env = await makeFrame(ctx, { occlusion });
       try {
         const { info } = await openBytes(env.frame, gridOfBoxes(40));
         env.frame.camera.setView({ target: [0, 0, 0], distance: 120, azimuth: 30 * deg, elevation: 45 * deg });
@@ -151,13 +152,13 @@ export const tests = [
   {
     name: 'cull: boxes outside the frustum are culled and the box in view is kept',
     break: 'cull-plane-flipped',
-    rule: async (ctx) => {
+    rule: async (ctx, occlusion) => {
       const w = new GlbWriter();
       const mesh = addMesh(w, boxData(), { material: material(w, [0.8, 0.3, 0.3]) });
       const at = { centre: [0, 0, 0], left: [-100, 0, 0], right: [100, 0, 0], above: [0, 100, 0], below: [0, -100, 0], behind: [0, 0, 60] };
       const nodes = Object.entries(at).map(([name, translation]) => w.node({ name, mesh, translation }));
       w.scene(nodes);
-      const env = await makeFrame(ctx);
+      const env = await makeFrame(ctx, { occlusion });
       try {
         await openBytes(env.frame, w.build());
         // eye at (0, 0, 20) looking along -z
@@ -178,7 +179,7 @@ export const tests = [
   {
     name: 'cull: a still view draws the same picture frame after frame, even where surfaces coincide',
     break: 'cull-order-alternates',
-    rule: async (ctx) => {
+    rule: async (ctx, occlusion) => {
       // 70 squares in one plane, each its own colour: where they overlap, equal depths are
       // decided by draw order, so the picture is stable only if the order is.
       const w = new GlbWriter();
@@ -189,7 +190,7 @@ export const tests = [
         nodes.push(w.node({ mesh: addMesh(w, sq, { material: m }) }));
       }
       w.scene(nodes);
-      const env = await makeFrame(ctx);
+      const env = await makeFrame(ctx, { occlusion });
       try {
         await openBytes(env.frame, w.build());
         env.frame.camera.setView({ target: [0, 0, 0], distance: 5, azimuth: 0, elevation: 60 * deg });
@@ -205,3 +206,9 @@ export const tests = [
     },
   },
 ];
+
+export const tests = [true, false].flatMap((occlusion) => cases.map((t) => ({
+  ...t,
+  name: `${t.name} [occlusion ${occlusion ? 'on' : 'off'}]`,
+  rule: (ctx) => t.rule(ctx, occlusion),
+})));

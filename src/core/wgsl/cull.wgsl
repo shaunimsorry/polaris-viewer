@@ -47,6 +47,8 @@ const WG: u32 = 64u;
 //   bit 24  occlusion: the history is not updated (occlusion.wgsl)
 //   bit 25  occlusion: phase 1 ignores the hidden flags (occlusion.wgsl)
 //   bit 26  every work item goes to bucket 0
+//   bit 27  occlusion: a box that reaches the near plane is projected anyway (occlusion.wgsl)
+//   bit 28  occlusion: the level of the test may leave a texel of the rectangle unread (occlusion.wgsl)
 fn dispatchWidth() -> u32 { return (frame.info.w >> 3u) & 0xffffu; }
 fn workgroupIndex(wg: vec3u) -> u32 { return wg.x + wg.y * dispatchWidth(); }
 

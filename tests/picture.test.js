@@ -63,12 +63,13 @@ async function setup(ctx, hide, envOptions = {}) {
   return { env, scene, synth };
 }
 
-export const tests = [
+/** The rules, run once with occlusion on and once with it off (the single-pass path: the fallback, and the reference of the on-off pairs). */
+const cases = [
   {
     name: 'picture: clusters and the GPU cull draw what a per-primitive reference draws (instancing, mirrored node, indices, strips, fans)',
     break: 'mirror-flag-not-set',
-    rule: async (ctx) => {
-      const { env, scene, synth } = await setup(ctx, ['hidden box']);
+    rule: async (ctx, occlusion) => {
+      const { env, scene, synth } = await setup(ctx, ['hidden box'], { occlusion });
       try {
         for (const view of Object.keys(VIEWS)) {
           const { mine, theirs, width, height } = await bothPictures(env, scene, view, ['hidden box']);
@@ -83,8 +84,8 @@ export const tests = [
   {
     name: 'picture: a double-sided material is drawn from both sides',
     break: 'double-sided-flag-not-set',
-    rule: async (ctx) => {
-      const { env, scene } = await setup(ctx, []);
+    rule: async (ctx, occlusion) => {
+      const { env, scene } = await setup(ctx, [], { occlusion });
       try {
         for (const view of ['triangle', 'behind']) {
           const { mine, theirs, width, height } = await bothPictures(env, scene, view, []);
@@ -103,8 +104,8 @@ export const tests = [
   {
     name: 'picture: a hidden node is not drawn, and showing it again draws it',
     break: 'hidden-flag-ignored',
-    rule: async (ctx) => {
-      const { env, scene, synth } = await setup(ctx, []);
+    rule: async (ctx, occlusion) => {
+      const { env, scene, synth } = await setup(ctx, [], { occlusion });
       try {
         const shown = await bothPictures(env, scene, 'overview', []);
         env.frame.camera.setView(VIEWS.overview);
@@ -122,11 +123,11 @@ export const tests = [
   {
     name: 'picture: a file larger than one pool page, spread over several pages, draws the same picture',
     break: 'pool-chunk-offset-ignored',
-    rule: async (ctx) => {
+    rule: async (ctx, occlusion) => {
       // a device of our own: it asks for the adapter's limits, so the vertex stage can bind several pages
       const gpu = await requestGpu();
       try {
-        const { env, scene } = await setup(ctx, [], { device: gpu.device, sceneOptions: { pageBytes: 8192, maxPages: 4 } });
+        const { env, scene } = await setup(ctx, [], { occlusion, device: gpu.device, sceneOptions: { pageBytes: 8192, maxPages: 4 } });
         try {
           ctx.assert(env.frame.scene.pages >= 3, `the device binds only ${env.frame.scene.pages} pool page(s); the test needs 3`);
           ctx.assert(env.frame.scene.info.pool.pages >= 3, `the file used ${env.frame.scene.info.pool.pages} page(s)`);
@@ -141,3 +142,9 @@ export const tests = [
     },
   },
 ];
+
+export const tests = [true, false].flatMap((occlusion) => cases.map((t) => ({
+  ...t,
+  name: `${t.name} [occlusion ${occlusion ? 'on' : 'off'}]`,
+  rule: (ctx) => t.rule(ctx, occlusion),
+})));

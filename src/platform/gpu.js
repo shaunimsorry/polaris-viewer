@@ -156,8 +156,26 @@ export async function requestGpu(opts = {}) {
 // ------------------------------------------------------------------ timestamps
 
 /**
+ * Milliseconds per pass from one frame's timestamps (`stamps[2 * i]` begins and `stamps[2 * i + 1]`
+ * ends pass `names[i]`). A pass the frame did not write (`wrote` does not hold its name) did not
+ * run: its entry is `null`, whatever the slot still holds from an earlier frame.
+ * @param {BigUint64Array} stamps @param {string[]} names @param {Set<string>} wrote
+ * @returns {{ [name: string]: number | null }}
+ */
+export function passTimes(stamps, names, wrote) {
+  const out = {};
+  names.forEach((n, i) => {
+    if (!wrote.has(n) && !isBroken('timestamps-unwritten-read-as-zero')) { out[n] = null; return; }
+    const d = Number(stamps[i * 2 + 1] - stamps[i * 2]);
+    if (d >= 0) out[n] = d / 1e6;
+  });
+  return out;
+}
+
+/**
  * GPU time per named pass. A ring of `slots` frames: results arrive a few frames late and
- * a frame whose slot is still being read is simply not timed. `latest[name]` is in ms.
+ * a frame whose slot is still being read is simply not timed. `latest[name]` is in ms, or
+ * `null` for a pass the frame did not run (see `passTimes`).
  */
 export class TimestampRing {
   /** @param {GPUDevice} device @param {string[]} names pass names, two timestamps each */
@@ -170,6 +188,7 @@ export class TimestampRing {
     this.resolveBuffer = device.createBuffer({ size: 256 * slots, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     this.read = Array.from({ length: slots }, () => device.createBuffer({ size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
     this.busy = new Array(slots).fill(false);
+    this.wrote = Array.from({ length: slots }, () => new Set()); // the passes each slot's frame wrote
     this.slot = -1;
     this.active = false;
     this.latest = {};
@@ -179,11 +198,13 @@ export class TimestampRing {
   begin() {
     this.slot = (this.slot + 1) % this.slots;
     this.active = !this.busy[this.slot];
+    if (this.active) this.wrote[this.slot] = new Set();
   }
 
   /** timestampWrites for a pass: which = 'begin', 'end' or 'both'. undefined when this frame is not timed. */
   writes(name, which) {
     if (!this.active) return undefined;
+    this.wrote[this.slot].add(name);
     const base = this.slot * this.perSlot + this.names.indexOf(name) * 2;
     const w = { querySet: this.querySet };
     if (which !== 'end') w.beginningOfPassWriteIndex = base;
@@ -202,14 +223,12 @@ export class TimestampRing {
   collect() {
     if (!this.active) return;
     const slot = this.slot;
+    const wrote = this.wrote[slot];
     this.busy[slot] = true;
     this.read[slot].mapAsync(GPUMapMode.READ, 0, this.perSlot * 8).then(() => {
       const t = new BigUint64Array(this.read[slot].getMappedRange(0, this.perSlot * 8).slice(0));
       this.read[slot].unmap();
-      this.names.forEach((n, i) => {
-        const d = Number(t[i * 2 + 1] - t[i * 2]);
-        if (d >= 0) this.latest[n] = d / 1e6;
-      });
+      Object.assign(this.latest, passTimes(t, this.names, wrote));
       this.busy[slot] = false;
     }, () => { this.busy[slot] = false; });
   }

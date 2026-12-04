@@ -25,7 +25,9 @@
 //
 // Nothing is removed from the picture by a stale history: a work item that was wrongly in the
 // history is drawn once too often in phase 1, one that was wrongly out of it is found by the
-// test in phase 2. The picture is the same as without occlusion; only the work differs.
+// test in phase 2. The picture is the same as without occlusion; only the work differs, except that
+// a phase 2 item loses a depth tie (exactly equal depths) to a phase 1 item for one frame (see
+// src/core/occlusion.js).
 
 // The history lives in the second half of `flags` (cull.wgsl): word listCap + w is 1 when work
 // item w was visible in the last frame. This keeps the storage buffers of a compute stage at 8.
@@ -49,7 +51,8 @@ fn occluded(w: u32) -> bool {
     let corner = select(c.mn, c.mx, vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u));
     let rel = worldOf(nd, corner) - frame.eyeHi.xyz - frame.eyeLo.xyz;
     let q = frame.vp * vec4f(rel, 1.0);
-    if (q.w < near) { return false; } // reaches the near plane: no projection to test with
+    // reaches the near plane: no projection to test with. (bit 27: planted break)
+    if (q.w < near && (frame.info.w & (1u << 27u)) == 0u) { return false; }
     let n = q.xyz / q.w;
     lo = min(lo, n.xy);
     hi = max(hi, n.xy);
@@ -63,12 +66,14 @@ fn occluded(w: u32) -> bool {
   let p0 = vec2u(a);
   let p1 = vec2u(b);
   // The level whose texels are at least as big as the rectangle: at most 2 x 2 texels under it.
-  // Level k has texels of 2^(k + 1) pixels.
+  // Level k has texels of 2^(k + 1) pixels. (bit 28: planted break, up to 3 x 3 texels under the
+  // rectangle, of which the four read are the corners.)
   let levels = textureNumLevels(hiz);
+  let span = select(1u, 2u, (frame.info.w & (1u << 28u)) != 0u);
   var k = 0u;
   loop {
     let s = k + 1u;
-    if (((p1.x >> s) - (p0.x >> s)) <= 1u && ((p1.y >> s) - (p0.y >> s)) <= 1u) { break; }
+    if (((p1.x >> s) - (p0.x >> s)) <= span && ((p1.y >> s) - (p0.y >> s)) <= span) { break; }
     if (k + 1u >= levels) { break; }
     k++;
   }

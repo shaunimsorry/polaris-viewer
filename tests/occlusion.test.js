@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Occlusion culling: the picture with occlusion is the picture without it, pixel for pixel; the
-// depth pyramid never claims more than the depth buffer holds; a frame with no history (after a
-// load or a resize) is still right; the history, the hidden flags and the raster buckets behave.
-// The scenes have real occluders: a wall in front of many boxes.
+// Occlusion culling: the picture with occlusion is the picture without it, pixel for pixel, where
+// no two surfaces have exactly the same depth (an exact tie can go the other way for one frame, and
+// a test records that); the depth pyramid never claims more than the depth buffer holds; a frame
+// with no history (after a load or a resize) is still right; the history, the hidden flags and the
+// raster buckets behave; and a camera close to the surfaces (an eye inside a room, boxes that reach
+// behind it) loses nothing. The scenes have real occluders: a wall in front of many boxes.
 
-import { makeFrame, openBytes, readPixels, diffPictures, coverage, shaders } from './lib/engine.js';
+import { makeFrame, openBytes, readPixels, diffPictures, coverage, pixel, shaders } from './lib/engine.js';
 import { referenceDraw } from './lib/refdraw.js';
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData, mixedScene } from './lib/synth.js';
@@ -185,7 +187,7 @@ function scattered(x, y, s) {
 
 export const tests = [
   {
-    name: 'occlusion: a wall in front of many boxes draws the same picture with occlusion and without, on still views, even when the history comes from another view',
+    name: 'occlusion: a wall in front of many boxes draws the same picture with occlusion and without (where no two surfaces tie in depth), on still views, even when the history comes from another view',
     break: 'pyramid-uses-max',
     rule: async (ctx) => {
       for (const msaa of [4, 1]) { // the pyramid reads a multisampled or a single-sample depth texture
@@ -209,7 +211,7 @@ export const tests = [
     },
   },
   {
-    name: 'occlusion: on every frame of a scripted camera path (with a cut in the middle) no object that comes into view is missing, and phase 2 draws them',
+    name: 'occlusion: on every frame of a scripted camera path (with a cut in the middle, no depth ties) no object that comes into view is missing, and phase 2 draws them',
     break: 'occlusion-phase2-skipped',
     rule: async (ctx) => {
       const p = await pair(ctx, wallScene(3), {});
@@ -434,4 +436,184 @@ export const tests = [
       } finally { env.done(); }
     },
   },
+  {
+    name: 'occlusion: with the eye 1.7 m above a floor in a closed room, floor and ceiling boxes that reach behind the eye are drawn, and what is behind the walls is not',
+    break: 'occlusion-near-plane-ignored',
+    rule: async (ctx) => {
+      const p = await pair(ctx, roomScene(), { width: 160, height: 120 });
+      try {
+        let hidden = 0;
+        for (const [name, look] of Object.entries(ROOM_LOOKS)) {
+          const expected = await drawLook(p.off, look);
+          ctx.assert(new Set(Array.from({ length: 160 * 120 }, (_, i) => expected.slice(i * 4, i * 4 + 3).join())).size > 2, `${name}: the picture has no detail`);
+          for (let i = 1; i <= 3; i++) {
+            const d = diffPictures(await drawLook(p.on, look), expected, 0);
+            ctx.eq(d.pixels, 0, `${name}, frame ${i}: ${d.pixels} pixels differ from the picture without occlusion (largest difference ${d.max})`);
+          }
+          const r = await p.on.frame.culler.readBack();
+          hidden += r.inFrustum - r.visible;
+        }
+        ctx.assert(hidden > 100, `the walls hid only ${hidden} work items over the views: the test would prove little`);
+      } finally { p.done(); }
+    },
+  },
+  {
+    name: 'occlusion: close to a wall with narrow openings, a box seen only through an opening is drawn (the test reads every texel under the box)',
+    break: 'occlusion-level-too-fine',
+    rule: async (ctx) => {
+      const p = await pair(ctx, slitScene(), { width: 320, height: 180 });
+      try {
+        let hidden = 0;
+        let drawn = 0;
+        for (const [name, look] of Object.entries(SLIT_LOOKS)) {
+          const expected = await drawLook(p.off, look);
+          ctx.assert(coverage(expected, 320, 180) > 8000, `${name}: the picture is empty`);
+          for (let i = 1; i <= 3; i++) {
+            const d = diffPictures(await drawLook(p.on, look), expected, 0);
+            ctx.eq(d.pixels, 0, `${name}, frame ${i}: ${d.pixels} pixels differ from the picture without occlusion (largest difference ${d.max})`);
+          }
+          const r = await p.on.frame.culler.readBack();
+          hidden += r.inFrustum - r.visible;
+          drawn += r.visible;
+        }
+        ctx.assert(hidden > 100 && drawn > 100, `the wall hid ${hidden} and let ${drawn} work items through over the views: the test would prove little`);
+      } finally { p.done(); }
+    },
+  },
+  {
+    name: 'occlusion: the limit of "same picture": a surface at exactly the depth of another can lose the tie for the one frame in which it comes into view, and is right the frame after',
+    break: 'occlusion-history-not-updated',
+    rule: async (ctx) => {
+      // two identical quads, A (red, work item 0) and B (blue, work item 1), in the same place: every pixel
+      // they cover has the same depth in both. Without occlusion A is drawn first and keeps the tie.
+      const w = new GlbWriter();
+      const quad = {
+        positions: new Float32Array([-2, 0, 0, 2, 0, 0, 2, 3, 0, -2, 3, 0]),
+        indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
+        min: [-2, 0, 0], max: [2, 3, 0],
+      };
+      const a = w.node({ mesh: addMesh(w, quad, { material: material(w, [0.9, 0.1, 0.1]) }) });
+      const b = w.node({ mesh: addMesh(w, quad, { material: material(w, [0.1, 0.1, 0.9]) }) });
+      w.scene([a, b]);
+      const p = await pair(ctx, w.build(), { width: 80, height: 60 });
+      try {
+        const look = { eye: [0, 1.5, 8], forward: [0, 0, -1] };
+        const centre = (pic) => pixel(pic, 80, 40, 30);
+        const isRed = (c) => c[0] > c[2] + 30;
+        const isBlue = (c) => c[2] > c[0] + 30;
+        for (const e of [p.on, p.off]) e.frame.scene.setVisible(a, false);
+        for (let i = 0; i < 3; i++) { await drawLook(p.on, look); await drawLook(p.off, look); }
+        ctx.assert(isBlue(centre(await drawLook(p.on, look))), `with A hidden the centre is blue (B), it is ${centre(await drawLook(p.on, look))}`);
+        for (const e of [p.on, p.off]) e.frame.scene.setVisible(a, true);
+        const want = await drawLook(p.off, look);
+        ctx.assert(isRed(centre(want)), `without occlusion A wins the tie: the centre is ${centre(want)}, expected red`);
+        // the frame in which A comes into view: phase 1 draws B from the history, phase 2 draws A, and the tie goes to B
+        const first = await drawLook(p.on, look);
+        const r = await p.on.frame.culler.readBack();
+        ctx.eq(r.phases[1].drawn, 1, 'work items drawn in phase 2 when A comes into view');
+        ctx.assert(isBlue(centre(first)), `the frame A comes into view: the centre is ${centre(first)}, B keeps the tie`);
+        ctx.assert(diffPictures(first, want, 0).pixels > 500, 'the tie should flip a large part of the picture for that frame');
+        // the frame after: both are in the history, phase 1 draws them in index order, and A wins again
+        const after = await drawLook(p.on, look);
+        ctx.eq(diffPictures(after, want, 0).pixels, 0, 'the frame after A came into view differs from the picture without occlusion');
+        ctx.eq((await p.on.frame.culler.readBack()).phases[1].drawn, 0, 'work items drawn in phase 2 the frame after');
+      } finally { p.done(); }
+    },
+  },
 ];
+
+// ------------------------------------------------------------------ close range
+
+/** Draw from `look` (an eye and a direction) and return the picture. */
+async function drawLook(env, { eye, forward }) {
+  env.frame.camera.setLookFrom(eye, forward, 5);
+  env.frame.renderFrame();
+  return readPixels(env.device, env.target.texture, env.target.width, env.target.height);
+}
+
+/**
+ * A closed room, 6 m by 6 m and 3 m high, a floor and a ceiling much larger than the room (their boxes
+ * reach well behind the eye and far past the walls), thick walls, and a ring of boxes outside the
+ * walls that nothing inside can see. Unit boxes scaled to size; the origin is on the floor, the eye 1.7 m above it.
+ */
+function roomScene() {
+  const w = new GlbWriter();
+  const box = (rgb) => addMesh(w, boxData(), { material: material(w, rgb) });
+  const floor = box([0.55, 0.5, 0.4]);
+  const wall = box([0.7, 0.7, 0.75]);
+  const ceiling = box([0.8, 0.8, 0.85]);
+  const crate = box([0.9, 0.3, 0.2]);
+  const outside = box([0.2, 0.7, 0.3]);
+  const base = box([0.15, 0.15, 0.6]);
+  const slab = (mesh, t, s) => w.node({ mesh, translation: t, scale: s });
+  // Under the floor and over the ceiling, a layer of four slabs around a 1 m hole at the eye: if the
+  // floor or ceiling is wrongly culled, this is what shows. None of the four is as long as the room, so
+  // for any direction of view at least one has no corner behind the eye: it does not reach the near plane.
+  const layer = (y, thickness) => [
+    slab(base, [0, y, -10.25], [40, thickness, 19.5]), slab(base, [0, y, 10.25], [40, thickness, 19.5]),
+    slab(base, [-10.25, y, 0], [19.5, thickness, 1]), slab(base, [10.25, y, 0], [19.5, thickness, 1]),
+  ];
+  const nodes = [
+    slab(floor, [0, -0.1, 0], [40, 0.2, 40]),
+    ...layer(-0.45, 0.5),
+    slab(ceiling, [0, 3.1, 0], [40, 0.2, 40]),
+    ...layer(3.45, 0.5),
+    slab(wall, [0, 1.5, -3.15], [6.6, 3, 0.3]), slab(wall, [0, 1.5, 3.15], [6.6, 3, 0.3]),
+    slab(wall, [-3.15, 1.5, 0], [0.3, 3, 6]), slab(wall, [3.15, 1.5, 0], [0.3, 3, 6]),
+    slab(crate, [-1.5, 0.4, -1.8], [0.8, 0.8, 0.8]), slab(crate, [1.6, 0.3, -2], [0.6, 0.6, 0.6]), slab(crate, [0.2, 0.25, 2], [0.5, 0.5, 0.5]),
+  ];
+  const r = rng(7);
+  for (let k = 0; k < 90; k++) { // outside: a ring from 5 m to 18 m, on the floor
+    const angle = r() * 2 * Math.PI;
+    const dist = 5 + r() * 13;
+    const s = 0.8 + r() * 2.2;
+    nodes.push(slab(outside, [Math.cos(angle) * dist, s / 2, Math.sin(angle) * dist], [s, s, s]));
+  }
+  w.scene(nodes);
+  return w.build();
+}
+
+const ROOM_LOOKS = {
+  ahead: { eye: [0, 1.7, 0], forward: [0, -0.2, -1] },
+  down: { eye: [0, 1.7, 0], forward: [0.3, -0.7, -1] },
+  right: { eye: [0.4, 1.7, 0.3], forward: [1, -0.15, -0.2] },
+  behind: { eye: [0, 1.7, 0], forward: [-0.5, -0.3, 1] },
+  corner: { eye: [-2, 1.7, 2], forward: [1, -0.25, -1] },
+  up: { eye: [0, 1.7, 0], forward: [0.2, 0.5, -1] },
+};
+
+/**
+ * A wall 4 m ahead of the eye made of boards with narrow gaps between them, and a crowd of boxes of
+ * every size behind it: a box is seen only through the gaps, and the pyramid texels over a gap are
+ * far while the ones next to it are near.
+ */
+function slitScene() {
+  const w = new GlbWriter();
+  const box = (rgb) => addMesh(w, boxData(), { material: material(w, rgb) });
+  const board = box([0.65, 0.65, 0.7]);
+  const floor = box([0.5, 0.45, 0.4]);
+  const colours = [[0.9, 0.2, 0.2], [0.2, 0.8, 0.3], [0.25, 0.35, 0.9], [0.9, 0.8, 0.2]].map(box);
+  const r = rng(11);
+  const nodes = [w.node({ mesh: floor, translation: [0, -0.1, 0], scale: [60, 0.2, 60] })];
+  let x = -9;
+  while (x < 9) { // boards and gaps along the wall
+    const width = 0.5 + r() * 1.1;
+    nodes.push(w.node({ mesh: board, translation: [x + width / 2, 1.6, -4], scale: [width, 3.2, 0.2] }));
+    x += width + 0.1 + r() * 0.3;
+  }
+  for (let k = 0; k < 260; k++) {
+    const s = 0.3 + r() * 1.3;
+    nodes.push(w.node({ mesh: colours[k % 4], translation: [-9 + r() * 18, 0.2 + r() * 2.8, -4.6 - r() * 8], scale: [s, s, s] }));
+  }
+  w.scene(nodes);
+  return w.build();
+}
+
+const SLIT_LOOKS = {
+  ahead: { eye: [0, 1.6, 0], forward: [0, 0, -1] },
+  left: { eye: [-1.3, 1.6, 0.5], forward: [0.2, 0.02, -1] },
+  right: { eye: [1.1, 1.5, 0.2], forward: [-0.15, 0, -1] },
+  wide: { eye: [0.35, 1.7, 2], forward: [0, -0.03, -1] },
+  slant: { eye: [-3, 1.6, -1], forward: [0.8, 0, -0.6] },
+  close: { eye: [0.7, 1.55, -2.4], forward: [0.05, 0.05, -1] },
+};

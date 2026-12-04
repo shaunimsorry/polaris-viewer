@@ -152,7 +152,8 @@ export class Culler {
   /**
    * The flags word of the frame uniform: bit 0 = reversed within a workgroup, bit 1 = no workgroup
    * guard, bit 2 = a scan that ignores chunks, then the dispatch width from bit 3, and bits 24 to 26
-   * for the occlusion phases and the buckets (all planted breaks only; see cull.wgsl).
+   * for the occlusion phases, the buckets and the occlusion test (bits 24 to 28; all planted breaks
+ * only; see cull.wgsl).
    */
   nextFlags() {
     const i = this.frameIndex++;
@@ -164,6 +165,8 @@ export class Culler {
     if (isBroken('occlusion-history-not-updated')) flags |= 1 << 24;
     if (isBroken('occlusion-phase1-ignores-hidden')) flags |= 1 << 25;
     if (isBroken('cull-buckets-collapsed')) flags |= 1 << 26;
+    if (isBroken('occlusion-near-plane-ignored')) flags |= 1 << 27;
+    if (isBroken('occlusion-level-too-fine')) flags |= 1 << 28;
     return flags | (this.dispatchWidth << 3);
   }
 

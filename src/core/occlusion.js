@@ -23,9 +23,15 @@
 //   phase 2   every work item is tested against the pyramid; the ones that pass are visible now,
 //             the history is rewritten with them, and the ones that were not drawn in phase 1 are
 //             drawn now, on top of what is already there.
-// The picture is the same as without occlusion. A frame with no history (the first after a load
-// or a resize) draws nothing in phase 1, the pyramid is empty, and phase 2 draws every work item
-// that is in view: a correct picture at the price of a frame without occlusion.
+// The picture is the same as without occlusion, pixel for pixel, except where two surfaces have
+// exactly the same depth. Without occlusion the work item drawn first wins such a tie (the depth
+// test is "greater", an equal depth fails); with occlusion every phase 2 item is drawn after every
+// phase 1 item, so a work item that comes into view in phase 2 loses the tie to a phase 1 item
+// that has a higher index, in the one frame in which it comes into view. The frame after, both are
+// in the history and are drawn in index order again. The drawing is not changed for this.
+// A frame with no history (the first after a load or a resize) draws nothing in phase 1, the
+// pyramid is empty, and phase 2 draws every work item that is in view: a correct picture (ties
+// included, they go in index order) at the price of a frame without occlusion.
 //
 // `Pyramid` is the texture and its build. `Occlusion` adds the two cull pipelines
 // (src/core/wgsl/occlusion.wgsl), which src/core/cull.js runs in its own passes, and the rule for
@@ -41,7 +47,7 @@ import { composeShader } from './shadertext.js';
 import { isBroken } from './testhooks.js';
 
 export const PYRAMID_FORMAT = 'r32float';
-const GROUP_SIZE = 8; // the workgroup of pyramid.wgsl is 8 x 8
+const GROUP_SIZE = 8;
 
 /**
  * Sizes of the pyramid levels for a depth buffer of `width` x `height`: level 0 is half the size
@@ -135,17 +141,25 @@ export class Pyramid {
 
   get ready() { return this.texture !== null; }
 
-  /** Record the build: one pass, one dispatch per level. `timing` is the timestamp ring or null. */
+  /**
+   * Record the build: level 0 in a pass of its own (timed as `pyramid0`), the other levels in a
+   * second pass (`pyramid`), one dispatch per level. `timing` is the timestamp ring or null.
+   */
   encode(enc, timing = null) {
-    const writes = timing && timing.writes('pyramid', 'both');
-    const pass = enc.beginComputePass({ label: 'pyramid', ...(writes ? { timestampWrites: writes } : {}) });
-    this.sizes.forEach((s, k) => {
-      const entry = k > 0 ? 'fromLevel' : this.samples > 1 ? 'fromDepthMs' : 'fromDepth';
-      pass.setPipeline(this.pipelines[entry]);
-      pass.setBindGroup(0, this.groups[k]);
-      pass.dispatchWorkgroups(Math.ceil(s.w / GROUP_SIZE), Math.ceil(s.h / GROUP_SIZE));
-    });
-    pass.end();
+    const split = (from, to, name) => {
+      const writes = timing && timing.writes(name, 'both');
+      const pass = enc.beginComputePass({ label: name, ...(writes ? { timestampWrites: writes } : {}) });
+      for (let k = from; k < to; k++) {
+        const s = this.sizes[k];
+        const entry = k > 0 ? 'fromLevel' : this.samples > 1 ? 'fromDepthMs' : 'fromDepth';
+        pass.setPipeline(this.pipelines[entry]);
+        pass.setBindGroup(0, this.groups[k]);
+        pass.dispatchWorkgroups(Math.ceil(s.w / GROUP_SIZE), Math.ceil(s.h / GROUP_SIZE));
+      }
+      pass.end();
+    };
+    split(0, 1, 'pyramid0');
+    if (this.sizes.length > 1) split(1, this.sizes.length, 'pyramid');
   }
 
   /**

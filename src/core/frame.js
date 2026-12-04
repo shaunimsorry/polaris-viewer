@@ -32,7 +32,7 @@ import { Camera, DEFAULT_LOOK, FRAME_UNIFORM_BYTES, backgroundColour, depthConve
 import { isBroken } from './testhooks.js';
 
 /** The passes the timestamp ring times, in this order (`new TimestampRing(device, TIMED_PASSES)`). */
-export const TIMED_PASSES = ['cull', 'draw', 'pyramid', 'cull2', 'draw2'];
+export const TIMED_PASSES = ['cull', 'draw', 'pyramid0', 'pyramid', 'cull2', 'draw2'];
 
 /**
  * @param {object} opts
@@ -225,8 +225,9 @@ export class Frame {
     this.textures = {
       key,
       msaa: this.msaa > 1 ? this.device.createTexture({ label: 'colour msaa', size: [width, height], format: this.format, sampleCount: this.msaa, usage }) : null,
-      // the depth is read by the pyramid build (occlusion)
-      depth: this.device.createTexture({ label: 'depth', size: [width, height], format: this.depth.format, sampleCount: this.msaa, usage: usage | GPUTextureUsage.TEXTURE_BINDING }),
+      // the depth is read by the pyramid build (occlusion); without occlusion nothing reads it, and a
+      // depth texture that cannot be sampled may keep the GPU's depth compression
+      depth: this.device.createTexture({ label: 'depth', size: [width, height], format: this.depth.format, sampleCount: this.msaa, usage: this.occlusion ? usage | GPUTextureUsage.TEXTURE_BINDING : usage }),
     };
     this.textures.msaaView = this.textures.msaa ? this.textures.msaa.createView() : null;
     this.textures.depthView = this.textures.depth.createView();

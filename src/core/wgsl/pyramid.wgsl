@@ -26,6 +26,12 @@
 //   fromDepth    level 0 from a single-sample depth texture
 //   fromLevel    level n from level n - 1
 //
+// Level 0 is where the time goes (reading the 4-sample depth: 59 MB at 2560 x 1440), so each of its
+// threads reads one pixel (all of its samples) and a workgroup of
+// 16 x 16 threads reduces the 2 x 2 pixels of each texel through workgroup memory; on an integrated
+// GPU that is 20 % faster than one thread reading the 16 values of a texel. Every sample is still
+// read: a pyramid that left one out could not promise to be at most the nearest depth of a region.
+//
 // params.x: planted-break bits (bit 0: nearest instead of farthest, bit 1: the extra texel of an
 // odd size is dropped, bit 2: only sample 0 of a multisampled texel is read).
 
@@ -59,9 +65,6 @@ fn finish(g: vec2u, z: f32) {
   textureStore(dst, g, vec4f(z, 0.0, 0.0, 0.0));
 }
 
-// The loads of a texel are written out for the common case: the loop version of the same reads is
-// 2.7 times slower on an integrated GPU (the loads of a 2 x 2 x 4 texel in one go).
-
 /** All samples of one pixel of the multisampled depth. */
 fn pixelMs(at: vec2u) -> f32 {
   var z = textureLoad(srcMs, at, 0);
@@ -73,40 +76,54 @@ fn pixelMs(at: vec2u) -> f32 {
   return z;
 }
 
-@compute @workgroup_size(8, 8)
-fn fromDepthMs(@builtin(global_invocation_id) g: vec3u) {
-  let dd = textureDimensions(dst);
-  if (g.x >= dd.x || g.y >= dd.y) { return; }
+var<workgroup> tile: array<f32, 256>; // the farthest depth of 16 x 16 pixels, one per thread
+
+/** The farthest of the 2 x 2 pixels of texel `l` (0 to 7 in each direction) of the workgroup's tile. */
+fn reduceTile(l: vec2u) -> f32 {
+  let i = l.y * 32u + l.x * 2u;
+  return farther(farther(tile[i], tile[i + 1u]), farther(tile[i + 16u], tile[i + 17u]));
+}
+
+@compute @workgroup_size(16, 16)
+fn fromDepthMs(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let l = l3.xy;
   let sd = textureDimensions(srcMs);
   let last = sd - vec2u(1u);
-  let b = g.xy * 2u;
-  var z = farther(farther(pixelMs(min(b, last)), pixelMs(min(b + vec2u(1u, 0u), last))),
-                  farther(pixelMs(min(b + vec2u(0u, 1u), last)), pixelMs(min(b + vec2u(1u, 1u), last))));
-  if (isEdge(g.xy, dd, sd)) {
-    let e = edgeExtent(g.xy, dd, sd);
+  tile[l.y * 16u + l.x] = pixelMs(min(wg.xy * 16u + l, last));
+  workgroupBarrier();
+  let dd = textureDimensions(dst);
+  let g = wg.xy * 8u + l;
+  if (l.x >= 8u || l.y >= 8u || g.x >= dd.x || g.y >= dd.y) { return; }
+  var z = reduceTile(l);
+  if (isEdge(g, dd, sd)) {
+    let b = g * 2u;
+    let e = edgeExtent(g, dd, sd);
     for (var j = 0u; j < e.y; j++) {
       for (var i = 0u; i < e.x; i++) { z = farther(z, pixelMs(min(b + vec2u(i, j), last))); }
     }
   }
-  finish(g.xy, z);
+  finish(g, z);
 }
 
-@compute @workgroup_size(8, 8)
-fn fromDepth(@builtin(global_invocation_id) g: vec3u) {
-  let dd = textureDimensions(dst);
-  if (g.x >= dd.x || g.y >= dd.y) { return; }
+@compute @workgroup_size(16, 16)
+fn fromDepth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let l = l3.xy;
   let sd = textureDimensions(srcDepth);
   let last = sd - vec2u(1u);
-  let b = g.xy * 2u;
-  var z = farther(farther(textureLoad(srcDepth, min(b, last), 0), textureLoad(srcDepth, min(b + vec2u(1u, 0u), last), 0)),
-                  farther(textureLoad(srcDepth, min(b + vec2u(0u, 1u), last), 0), textureLoad(srcDepth, min(b + vec2u(1u, 1u), last), 0)));
-  if (isEdge(g.xy, dd, sd)) {
-    let e = edgeExtent(g.xy, dd, sd);
+  tile[l.y * 16u + l.x] = textureLoad(srcDepth, min(wg.xy * 16u + l, last), 0);
+  workgroupBarrier();
+  let dd = textureDimensions(dst);
+  let g = wg.xy * 8u + l;
+  if (l.x >= 8u || l.y >= 8u || g.x >= dd.x || g.y >= dd.y) { return; }
+  var z = reduceTile(l);
+  if (isEdge(g, dd, sd)) {
+    let b = g * 2u;
+    let e = edgeExtent(g, dd, sd);
     for (var j = 0u; j < e.y; j++) {
       for (var i = 0u; i < e.x; i++) { z = farther(z, textureLoad(srcDepth, min(b + vec2u(i, j), last), 0)); }
     }
   }
-  finish(g.xy, z);
+  finish(g, z);
 }
 
 @compute @workgroup_size(8, 8)
