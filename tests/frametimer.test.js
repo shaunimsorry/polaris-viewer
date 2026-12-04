@@ -74,4 +74,24 @@ export const tests = [
       ctx.eq(row(timerRows(stats({ cull: 1, draw: 1 }, false)), 'GPU pyramid'), undefined, 'no pyramid row without occlusion');
     },
   },
+  {
+    name: 'frame timer: every other pass the view mode names has a line of its own, however many there are, and a pass that did not run has none; the mode shown has a line',
+    break: 'frametimer-extra-passes-hidden',
+    rule: async (ctx) => {
+      const gpu = { cull: 0.5, draw: 2, pyramid0: 1, pyramid: 0.25, cull2: 0.25, draw2: 0.5 };
+      for (let i = 0; i < 40; i++) gpu[`shadow ${i}`] = 0.1; // far more passes than the core's six
+      gpu.composite = 0.25;
+      gpu.ao = null; // a pass of a mode that was shown before: no time now
+      const rows = timerRows({ ...stats(gpu), viewMode: 'lit', preparing: null });
+      for (let i = 0; i < 40; i++) ctx.eq(row(rows, `GPU shadow ${i}`), '0.100 ms', `the line of pass shadow ${i}`);
+      ctx.eq(row(rows, 'GPU composite'), '0.250 ms', 'a pass with a name of its own');
+      ctx.eq(row(rows, 'GPU ao'), undefined, 'a pass that did not run in the last timed frame has no line');
+      ctx.eq(row(rows, 'GPU draw'), '2.50 ms', 'the core stages are as before');
+      ctx.eq(row(rows, 'GPU total'), '8.75 ms', 'the total is every pass that ran');
+      ctx.eq(row(rows, 'View'), 'lit', 'the mode shown');
+      ctx.eq(row(timerRows({ ...stats(gpu), viewMode: 'lit', preparing: 'debug' }), 'View'), 'lit (debug preparing)', 'and the one that is being prepared');
+      ctx.eq(row(timerRows(stats(null)), 'GPU total'), undefined, 'no total without timestamps');
+      ctx.eq(row(timerRows(stats({})), 'GPU total'), undefined, 'and none before the first timed frame');
+    },
+  },
 ];

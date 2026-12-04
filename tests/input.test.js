@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Keyboard and mouse input (src/platform/input.js): synthetic events become intents, and nothing
-// stays held when the window loses focus. The events go to stand-in elements, not to the page.
+// Keyboard and mouse input (src/platform/input.js): synthetic events become intents, clicks and drags, and nothing
+// stays held when the window loses focus. The events go to stand-in elements, not to the page. What a key or a button
+// means is the table of src/ui/keys.js: the rig wires the input to the real registry as the page does.
 
 import { wireInput } from '../src/platform/input.js';
+import { createKeys, wireCameraKeys } from '../src/ui/keys.js';
 
 /** Stand-ins for the canvas, the window and the document, and a record of what the input called. */
 function rig(mode = 'walk') {
@@ -26,16 +28,25 @@ function rig(mode = 'walk') {
   const doc = new EventTarget();
   doc.pointerLockElement = null;
   doc.visibilityState = 'visible';
-  const calls = { modes: [], homes: 0, changes: 0, orbit: [], wheel: [], exits: 0 };
+  const calls = { modes: [], homes: 0, changes: 0, wheel: [], exits: 0, gestures: [] };
   doc.exitPointerLock = () => { calls.exits++; doc.pointerLockElement = null; doc.dispatchEvent(new Event('pointerlockchange')); }; // the browser gives the capture back
-  const flycam = { orbit: (a, e) => calls.orbit.push([a, e]), wheel: (d) => calls.wheel.push(d) };
+  const flycam = { wheel: (d) => calls.wheel.push(d) };
+  const registry = createKeys();
+  // the registry as the page uses it, with a note of every click and drag the input reports (the table maps only some of them to an action)
+  const keys = { held: (ev) => registry.held(ev), key: (ev) => registry.key(ev), pointer: (g) => { calls.gestures.push(g); return registry.pointer(g); } };
   const input = wireInput(el, {
-    mode: () => mode, flycam, keyTarget: root, doc,
+    mode: () => mode, flycam, keys, keyTarget: root, doc,
     onMode: (m) => calls.modes.push(m), onHome: () => { calls.homes++; }, onChange: () => { calls.changes++; },
   });
+  wireCameraKeys(registry, input);
   const key = (type, code, init = {}, target = root) => target.dispatchEvent(new KeyboardEvent(type, { code, bubbles: true, cancelable: true, ...init }));
-  return { root, select, el, doc, calls, input, key, done: () => input.dispose() };
+  /** One pointer event on the canvas, as the browser sends it for a mouse. */
+  const pointer = (type, init = {}) => el.dispatchEvent(new PointerEvent(type, { pointerId: 1, bubbles: true, cancelable: true, ...init }));
+  return { root, select, el, doc, calls, input, key, pointer, registry, done: () => input.dispose() };
 }
+
+/** The bit of each button (left, middle, right) in `PointerEvent.buttons`: the middle button is 4 and the right one 2. */
+const BIT = [1, 4, 2];
 
 export const tests = [
   {
@@ -201,6 +212,133 @@ export const tests = [
         r.doc.pointerLockElement = null; // nothing to give back: no call
         r.input.goHome();
         ctx.eq(r.calls.exits, 0, 'without a capture the browser is not asked');
+      } finally { r.done(); }
+    },
+  },
+  {
+    name: 'input: for each mouse button a press that moves less than 4 px is a click and one that moves 4 px or more is a drag, and two buttons are told apart',
+    break: 'click-drag-threshold',
+    rule: async (ctx) => {
+      const r = rig('orbit');
+      try {
+        const x0 = 100;
+        const y0 = 200;
+        /** Press `button` at (x0, y0), move through `path` (offsets), release at the last point: the gestures it made. */
+        const press = (button, path, init = {}) => {
+          r.calls.gestures.length = 0;
+          r.pointer('pointerdown', { button, clientX: x0, clientY: y0, ...init });
+          for (const [dx, dy] of path) r.pointer('pointermove', { clientX: x0 + dx, clientY: y0 + dy, buttons: BIT[button] });
+          const [lx, ly] = path.length ? path[path.length - 1] : [0, 0];
+          r.pointer('pointerup', { button, clientX: x0 + lx, clientY: y0 + ly });
+          return r.calls.gestures.map((g) => `${g.type}${g.phase ? ':' + g.phase : ''}`);
+        };
+        for (const button of [0, 1, 2]) {
+          const name = ['left', 'middle', 'right'][button];
+          ctx.eq(press(button, []).join(), 'click', `${name}: a press and release in place is a click`);
+          ctx.eq(press(button, [[3.9, 0]]).join(), 'click', `${name}: 3.9 px is still a click`);
+          ctx.eq(press(button, [[2, 2]]).join(), 'click', `${name}: a slanted 2.8 px is a click`);
+          ctx.eq(press(button, [[4, 0]]).join(), 'drag:start,drag:end', `${name}: 4 px is a drag`);
+          ctx.eq(press(button, [[0, -5]]).join(), 'drag:start,drag:end', `${name}: 5 px up is a drag`);
+          ctx.eq(press(button, [[3, 3]]).join(), 'drag:start,drag:end', `${name}: a slanted 4.2 px is a drag`);
+          // a press that wandered off and came back to its start is still a drag: it began one
+          ctx.eq(press(button, [[10, 0], [0, 0]]).join(), 'drag:start,drag:move,drag:end', `${name}: back where it started, still a drag`);
+          // wobbling inside the limit and releasing is a click, reported where it was released
+          press(button, [[1, 1], [-2, 1], [2, -2]]);
+          const click = r.calls.gestures[0];
+          ctx.eq(`${click.type} ${click.button} ${click.x} ${click.y}`, `click ${button} ${x0 + 2} ${y0 - 2}`, `${name}: the click is where the button went up`);
+        }
+        // the first drag event carries the distance from the press (nothing is lost), the later ones the movement since the last
+        press(0, [[5, 0], [8, 2], [8, 2]]);
+        const moves = r.calls.gestures.filter((g) => g.type === 'drag').map((g) => `${g.phase} ${g.dx},${g.dy}`);
+        ctx.eq(moves.join(' | '), 'start 5,0 | move 3,2 | move 0,0 | end 0,0', 'the drag events: the whole distance first, then the steps');
+        // modifiers are those of the press
+        press(1, [[9, 0]], { shiftKey: true });
+        ctx.eq(r.calls.gestures.map((g) => `${g.shift}`).join(), 'true,true', 'Shift held at the press goes with every event of the drag');
+        // two buttons together, as a mouse sends them: pointerdown for the first button only, the second arrives as a pointermove carrying
+        // `buttons`, and pointerup comes for the last one. Left is pressed and released in place while middle is held and dragged.
+        r.calls.gestures.length = 0;
+        r.pointer('pointerdown', { button: 0, buttons: 1, clientX: x0, clientY: y0 });
+        r.pointer('pointermove', { button: 1, buttons: 1 | 4, clientX: x0, clientY: y0 }); // the middle button goes down: no pointerdown for it
+        r.pointer('pointermove', { button: 0, buttons: 4, clientX: x0, clientY: y0 }); // the left one goes up in place: a click
+        ctx.eq(r.calls.gestures.map((g) => `${g.button}${g.type[0]}`).join(), '0c', 'the left button let go in a pointermove: a click');
+        r.pointer('pointerup', { button: 1, buttons: 0, clientX: x0, clientY: y0 });
+        ctx.eq(r.calls.gestures.length, 1, 'the middle button was never pressed as far as the input knows: nothing more');
+        // the table maps the gestures: the left click selects, the left and the middle drag orbit
+        const seen = [];
+        r.registry.on('select', () => seen.push('select'));
+        r.registry.on('view.orbit', (g) => seen.push(`orbit ${g.phase}`));
+        press(0, []);
+        press(0, [[6, 0]]);
+        press(1, [[0, 7]]);
+        ctx.eq(seen.join(), 'select,orbit start,orbit end,orbit start,orbit end', 'what the table makes of them');
+      } finally { r.done(); }
+    },
+  },
+  {
+    name: 'input: in Walk a left click captures the mouse and is no click, the other buttons still click, and under the capture nothing clicks or drags',
+    break: 'input-click-under-lock',
+    rule: async (ctx) => {
+      const r = rig('walk');
+      let asked = 0;
+      r.el.requestPointerLock = () => { asked++; };
+      try {
+        r.pointer('pointerdown', { button: 0, clientX: 5, clientY: 5 });
+        r.pointer('pointerup', { button: 0, clientX: 5, clientY: 5 });
+        ctx.eq(asked, 1, 'the left click asked the browser for the capture');
+        ctx.eq(r.calls.gestures.length, 0, 'and was not a click');
+        r.pointer('pointerdown', { button: 2, clientX: 5, clientY: 5 });
+        r.pointer('pointerup', { button: 2, clientX: 5, clientY: 5 });
+        ctx.eq(r.calls.gestures.map((g) => `${g.type} ${g.button} ${g.mode}`).join(), 'click 2 walk', 'a right click is one, and says the mode');
+        r.calls.gestures.length = 0;
+        r.doc.pointerLockElement = r.el; // captured
+        for (const button of [0, 1, 2]) {
+          r.pointer('pointerdown', { button, clientX: 5, clientY: 5 });
+          r.pointer('pointerup', { button, clientX: 5, clientY: 5 });
+        }
+        ctx.eq(r.calls.gestures.length, 0, 'under the capture no button clicks');
+        ctx.eq(asked, 1, 'and the capture is not asked for again');
+      } finally { r.done(); }
+    },
+  },
+  {
+    name: 'input: a drag ends when its button is let go even when the release arrives as a pointermove (two buttons held together), and the mouse then moves nothing',
+    break: 'release-keyed-by-button',
+    rule: async (ctx) => {
+      const r = rig('orbit');
+      try {
+        const x0 = 100;
+        const y0 = 200;
+        const turns = () => r.calls.gestures.filter((g) => g.type === 'drag').map((g) => `${g.button}:${g.phase}`).join(' ');
+        // the real sequence of a chord: left down, drag, right pressed (a pointermove), left released (a pointermove), right released (pointerup)
+        r.pointer('pointerdown', { button: 0, buttons: 1, clientX: x0, clientY: y0 });
+        r.pointer('pointermove', { button: -1, buttons: 1, clientX: x0 + 10, clientY: y0 });
+        ctx.eq(turns(), '0:start', 'the left drag started');
+        r.pointer('pointermove', { button: 2, buttons: 1 | 2, clientX: x0 + 12, clientY: y0 }); // right goes down
+        ctx.eq(turns(), '0:start 0:move', 'it goes on while the right button goes down');
+        r.pointer('pointermove', { button: 0, buttons: 2, clientX: x0 + 14, clientY: y0 }); // left goes up, right is still down
+        ctx.eq(turns(), '0:start 0:move 0:end', 'the left drag ended when the left button went up, though no pointerup came');
+        r.pointer('pointerup', { button: 2, buttons: 0, clientX: x0 + 14, clientY: y0 });
+        const after = r.calls.gestures.length;
+        // moving with no button down turns nothing
+        for (let i = 1; i <= 3; i++) r.pointer('pointermove', { button: -1, buttons: 0, clientX: x0 + 14 + 20 * i, clientY: y0 + 20 * i });
+        ctx.eq(r.calls.gestures.length, after, 'no drag goes on after every button is up');
+        // the other order: right is pressed first and released first, left is the last one up (pointerup says left)
+        r.calls.gestures.length = 0;
+        r.pointer('pointerdown', { button: 2, buttons: 2, clientX: x0, clientY: y0 });
+        r.pointer('pointermove', { button: 0, buttons: 2 | 1, clientX: x0 + 9, clientY: y0 });
+        r.pointer('pointermove', { button: 2, buttons: 1, clientX: x0 + 11, clientY: y0 }); // the right one goes up
+        ctx.eq(turns(), '2:start 2:end', 'the first button, let go first, ended its drag');
+        r.pointer('pointerup', { button: 0, buttons: 0, clientX: x0 + 11, clientY: y0 });
+        ctx.eq(turns(), '2:start 2:end', 'and the last pointerup adds nothing');
+        // a pointerup that names one button while another is still down ends only the named one
+        r.calls.gestures.length = 0;
+        r.pointer('pointerdown', { button: 0, buttons: 1, clientX: x0, clientY: y0 });
+        r.pointer('pointermove', { button: 1, buttons: 1 | 4, clientX: x0, clientY: y0 });
+        r.pointer('pointerup', { button: 0, buttons: 4, clientX: x0, clientY: y0 });
+        ctx.eq(r.calls.gestures.map((g) => g.type).join(), 'click', 'one release, one gesture');
+        // another pointer (a second finger) is not touched by this one's release
+        r.pointer('pointerup', { button: 1, buttons: 0, clientX: x0, clientY: y0, pointerId: 2 });
+        ctx.eq(r.calls.gestures.length, 1, 'and a pointer with no press does nothing');
       } finally { r.done(); }
     },
   },

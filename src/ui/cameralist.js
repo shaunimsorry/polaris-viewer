@@ -27,7 +27,7 @@ export function wireCameraList(select, pick) {
     if (select.value === '') return;
     pick(Number(select.value));
     if (!isBroken('cameralist-keeps-choice')) select.value = ''; // planted break: the choice stays, so the same camera cannot be chosen again
-    select.blur();
+    if (!isBroken('cameralist-keeps-focus')) select.blur(); // planted break: focus stays in the list, and W A S D are typing until the view is clicked
   });
   return {
     /** The cameras of the open file, by node name. */

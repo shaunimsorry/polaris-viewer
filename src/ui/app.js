@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // The viewer page (index.html): opens a GLB from a file picker, drag and drop, or ?file=<url>,
-// draws it with the flat renderer, and lets you orbit, walk, drive and fly through it (see the Help panel).
+// draws it in the view mode chosen in the top bar (Flat, the plain picture, by default; the others are listed there), and lets you
+// orbit, walk, drive and fly through it (see the Help panel). The keys and mouse routes are the table in keys.js.
 // Address options: ?file=<url>, ?msaa=1 (no multisampling), ?occlusion=0 (no occlusion culling).
 // A file opened with a file handle (the picker, a drop, or "Reopen"), or served by the helper at /file, is watched:
 // when it is saved again the new version replaces the old one (src/core/watch.js decides when the file is
@@ -32,11 +33,23 @@ import { handleLive, serverLive } from '../platform/live.js';
 import { saveHandle, loadHandle, allowRead } from '../platform/handlestore.js';
 import { createFrame, TIMED_PASSES } from '../core/frame.js';
 import { createFlatRenderer, FLAT_WGSL } from '../render/flat/index.js';
+import { createDebugRenderer, DEBUG_WGSL, DEBUG_VIEWS } from '../render/debug/index.js';
+import { createKeys, wireCameraKeys } from './keys.js';
+import { createModeBar, createNotesBadge, wireLoadNotes } from './viewmodes.js';
+import { mountTree } from './tree.js';
+import { mountInfo } from './info.js';
+import { mountLookPanel } from './lookpanel.js';
+import { mountAxis } from './axis.js';
+import { mountMeasure } from './measure.js';
+import { registerNavKeys } from './navkeys.js';
+import { createHooks, createPanelContext } from './panelcontext.js';
+import { wireTabs } from './tabs.js';
 import { createFrameTimer } from './frametimer.js';
 import { wireCameraList } from './cameralist.js';
 import { renderGpuPanel, loadPreference } from './gpupanel.js';
 
 const $ = (id) => document.getElementById(id);
+const ORBIT_RADIANS_PER_PIXEL = 0.005;
 const app = { gpu: null, frame: null, last: null, error: null, ready: null, watch: null, reloads: [], lastReload: null };
 window.polarisApp = app; // for measurements and tests of the page
 
@@ -289,6 +302,11 @@ async function start() {
   const gpuPanel = $('gpu');
   toggle($('gpuBtn'), gpuPanel);
   toggle($('phasesBtn'), $('phases'));
+  // the bar wraps onto more rows on a narrow window: the panels start below it, wherever it ends
+  const bar = $('bar');
+  const fitBar = () => document.documentElement.style.setProperty('--bar-h', `${Math.ceil(bar.getBoundingClientRect().bottom) + 8}px`);
+  new ResizeObserver(fitBar).observe(bar);
+  fitBar();
   let gpu;
   try {
     gpu = await requestGpu({ preference, onError: (m) => addNotice(`GPU error: ${m}`) });
@@ -306,16 +324,21 @@ async function start() {
   if (gpu.fallback) addNotice(gpu.warnings[0]);
   gpu.device.lost.then((info) => { showMessage('The GPU device was lost', [info.message || info.reason, 'Reload the page.'], true); });
 
-  const shaders = await loadShaders([FLAT_WGSL]); // the core's files and those of each registered renderer
+  const shaders = await loadShaders([FLAT_WGSL, DEBUG_WGSL]); // the core's files and those of each registered renderer
   const canvas = $('canvas');
   const { format, target, resize } = createCanvasTarget(canvas, gpu.device);
   const timing = gpu.timestamps ? new TimestampRing(gpu.device, TIMED_PASSES) : null;
   const probeTiming = gpu.timestamps ? new TimestampRing(gpu.device, ['cull', 'draw']) : null;
   const options = new URLSearchParams(location.search);
+  let modeBar = null; // made once the frame exists; the Debug renderer asks it which view to draw
   const frame = await createFrame({
     device: gpu.device, shaders, format, msaa: options.get('msaa') === '1' ? 1 : 4, occlusion: options.get('occlusion') !== '0', timing, probeTiming, mem: gpu.mem,
     onNotice: addNotice,
-    renderers: { flat: createFlatRenderer },
+    // the renderers: the first is shown first, the others are made in the background; one line each (Wire, Solid, Lit ... are added here)
+    renderers: {
+      flat: createFlatRenderer,
+      debug: () => createDebugRenderer({ view: () => (modeBar ? modeBar.debugView() : DEBUG_VIEWS[0].name) }),
+    },
   });
   app.frame = frame;
   frame.setTarget(target);
@@ -323,21 +346,70 @@ async function start() {
   frame.start({ request: (fn) => requestAnimationFrame(fn), cancel: (id) => cancelAnimationFrame(id) });
   new ResizeObserver(() => { if (resize()) frame.setTarget(target); }).observe(canvas);
 
-  // camera modes: buttons and the 1 2 3 4 keys; Home (button, Home key, H) is the start view
+  // every key and mouse route is a row of the table in keys.js; what happens is registered here, or by the module of the panel
+  const keys = createKeys();
+  app.keys = keys;
+
+  // camera modes: buttons and keys; Home (button and keys) is the start view
   const modeButtons = [...document.querySelectorAll('[data-mode]')];
   const syncMode = () => { for (const b of modeButtons) b.setAttribute('aria-pressed', String(b.dataset.mode === frame.flycam.mode)); };
-  const chooseMode = (mode) => { frame.setMode(mode); syncMode(); };
+  // the hooks on the frame that the panels share: after each frame, and before the camera mode changes (see panelcontext.js)
+  const hooks = createHooks(frame);
+  const chooseMode = (mode) => hooks.setMode(mode, syncMode);
   const goHome = () => { if (frame.home()) syncMode(); };
-  // the keys, the buttons and Home all go through the input, which gives the mouse capture back when the mode becomes orbit
-  for (const b of modeButtons) b.addEventListener('click', () => app.input.chooseMode(b.dataset.mode));
-  app.input = wireInput(canvas, { mode: () => frame.flycam.mode, flycam: frame.flycam, onMode: chooseMode, onHome: goHome, onChange: () => frame.wake() });
+  // the keys, the buttons and Home all go through the input, which gives the mouse capture back when the mode becomes orbit;
+  // the mode buttons are the actions camera.<mode> like the keys, so every way to a mode passes the hooks
+  app.input = wireInput(canvas, { mode: () => frame.flycam.mode, flycam: frame.flycam, keys, onMode: chooseMode, onHome: goHome, onChange: () => frame.wake() });
   frame.intents = app.input;
   app.chooseMode = app.input.chooseMode;
+  wireCameraKeys(keys, app.input, modeButtons);
+  // a drag turns the orbit view (the left button, or the middle one); in Walk, Drive and Free the mouse looks round by the pointer lock instead
+  keys.on('view.orbit', (g) => { if (g.mode === 'orbit' && g.phase !== 'end') frame.flycam.orbit(-g.dx * ORBIT_RADIANS_PER_PIXEL, g.dy * ORBIT_RADIANS_PER_PIXEL); });
+  keys.on('cancel', () => app.input.leaveLock()); // the browser gives the capture back on Esc by itself; this is the same, for a page that was not given the key
   syncMode();
+
+  // the mode bar: a button for each renderer the frame has, the toggles, the Debug view list; Z and Shift+Z
+  modeBar = createModeBar({ root: $('modebar'), frame, keys, debugViews: DEBUG_VIEWS });
+  app.modeBar = modeBar;
+  modeBar.restore();
+  const notes = createNotesBadge({ button: $('notesBtn'), panel: $('notes') });
+  wireLoadNotes(frame, notes);
+  app.notes = notes;
+
+  // the containers of the panels, shown with the buttons and with T and N and M; their modules fill them
+  const panelOf = (el, buttons, onChange = () => {}) => {
+    const p = {
+      get on() { return el.style.display === 'block'; },
+      set(on) { el.style.display = on ? 'block' : 'none'; onChange(on); },
+      toggle() { p.set(!p.on); },
+    };
+    for (const b of buttons) b.addEventListener('click', () => p.toggle());
+    return p;
+  };
+  const press = (button, on) => button.setAttribute('aria-pressed', String(on));
+  const tree = panelOf($('tree'), [$('treeBtn')], (on) => press($('treeBtn'), on));
+  const side = panelOf($('side'), [], () => syncLook());
+  const syncLook = () => press($('lookBtn'), side.on && tabs.selected() === 'look');
+  const tabs = wireTabs([{ name: 'info', button: $('infoTab'), panel: $('info') }, { name: 'look', button: $('lookTab'), panel: $('look') }], { onChange: () => syncLook() });
+  $('lookBtn').addEventListener('click', () => { if (side.on && tabs.selected() === 'look') side.set(false); else { tabs.show('look'); side.set(true); } });
+  // measuring needs the pointer, so opening it gives the mouse capture back and shows the orbit view
+  const measure = panelOf($('measure'), [$('measureBtn')], (on) => { press($('measureBtn'), on); if (on) app.input.chooseMode('orbit'); });
+  keys.on('panel.left', () => tree.toggle());
+  keys.on('panel.right', () => side.toggle());
+  keys.on('panel.measure', () => measure.toggle());
+  // what every panel module is given; the picker and the selection are put in the context here when the page has them
+  const panelContext = createPanelContext({ frame, keys, input: app.input, modeBar, panels: { tree, side, measure }, hooks });
+  mountTree($('treeBody'), panelContext);
+  mountInfo($('info'), panelContext);
+  mountLookPanel($('look'), panelContext);
+  mountAxis($('axis'), panelContext);
+  mountMeasure($('measure'), panelContext);
+  registerNavKeys(keys, panelContext);
 
   const timer = createFrameTimer($('timer'), frame);
   toggle($('timerBtn'), $('timer'), (on) => timer.show(on));
-  toggle($('helpBtn'), $('help'));
+  const help = keys.mountHelp($('keyHelp')); // the key table is made when the panel is opened: a handler registered later is on it by then
+  toggle($('helpBtn'), $('help'), (on) => { if (on) help.open(); });
   $('home').addEventListener('click', () => app.input.goHome());
   const cameraList = wireCameraList($('cameras'), (i) => frame.useCameraAt(i));
   app.fillCameras = () => cameraList.fill(frame.cameraNames()); // the cameras of the open file, by node name

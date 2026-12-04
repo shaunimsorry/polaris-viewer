@@ -41,11 +41,38 @@ The buttons at the top choose the camera mode; the keys 1 to 4 do the same.
 | Drive (3) | 14 m/s, eye 1.2 m above the ground. |
 | Free (4) | Flies along the view direction with no ground. Starts at 14 m/s; the wheel changes the speed. |
 
-- In Walk, Drive and Free, click the view to capture the mouse and move it to look. Esc gives the mouse back.
+- In Walk, Drive and Free, click the view to capture the mouse and move it to look. Esc gives the mouse back. While the mouse is captured the panels cannot be clicked and a click does not pick: press Esc first.
 - W A S D or the arrow keys move; in Free, E goes up and Q goes down. Hold Shift for ten times the speed.
 - Walk and Drive follow the ground under you and glide over steps. Walls are not solid yet: you can walk and fly through them.
 - Home (button, the Home key or H) returns to the start view. The list of cameras cuts to a camera of the file, by the name of its node.
-- The Frame timer shows the mode, the speed, the eye height above the ground and what the ground check costs.
+- The Frame timer shows the view mode, the mode, the speed, the eye height above the ground, what the ground check costs, and the GPU time of every pass the view mode draws with.
+
+### View modes
+
+The bar after the camera buttons has one button for each way the picture can be drawn; a button appears when the viewer has that renderer. **Flat** is the plain picture and the default. **Debug** colours the surfaces by what they are, and the list beside it chooses by what: the cluster, the object, the material, the world normal of the face, the occlusion phase that drew it (blue: from last frame's visible set, orange: found this frame, grey: occlusion off), or the distance from the eye in bands of 1 m, 10 m and 100 m. While a mode is being made ready its button says "preparing" and the old mode goes on drawing; the choice is remembered by the browser for the next start.
+
+The toggles next to the buttons (Shadows, AO, Sky & haze, Wire overlay) are greyed where the mode shown does not use them. Z steps through Flat, Solid, Lit and Material (the ones that exist), and Shift+Z switches Wire on and off.
+
+### All keys and mouse buttons
+
+The Help button lists every key and mouse route, made from the same table the viewer uses, so the list is never out of date; one that nothing does yet says "not yet".
+
+| Key or button | What it does |
+|---|---|
+| W A S D, arrows, E, Q, Shift | Move, up and down, ten times faster. |
+| 1 2 3 4 (also Numpad 1 to 4) | Orbit, Walk, Drive, Free. |
+| Home, H | Back to the start view. |
+| F | Frame the selection (not yet). |
+| Z, Shift+Z | Next view mode; Wire on and off. |
+| T, N, M | The Objects panel on the left, the Info and Look panel on the right, Measure. These panels are placeholders for now. |
+| Left drag, middle drag | Turn round the view (Orbit). A press that moves less than 4 px is a click, one that moves 4 px or more is a drag. |
+| Left click, Shift+left click | Select, add to the selection (not yet). |
+| Shift+middle drag, right drag, Ctrl+middle drag | Pan, zoom (not yet). |
+| Wheel | Move in and out; in Free the speed. |
+
+### Notes about the file
+
+When the reader had something to say about the file (a warning, or a shape that cannot be drawn yet, such as points and lines), a badge "N notes" appears in the bar after the file is opened or reloaded. It opens a list of every note, each text once with how many times it came. The badge is gone when a file has none.
 
 ## Requirements
 

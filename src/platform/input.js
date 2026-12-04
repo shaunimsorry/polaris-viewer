@@ -12,44 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Keyboard, mouse and pointer lock, turned into the intents the fly camera takes
-// (src/core/flycam.js): which of forward, back, left, right, up, down are held, how far the mouse
-// moved since the last read, and whether the modifier is down.
+// Raw input, turned into the intents the fly camera takes (src/core/flycam.js): which of forward, back, left, right,
+// up, down are held, how far the mouse moved since the last read, and whether the modifier is down. Nothing here knows
+// what a key or a button means: the table of keys and mouse routes is src/ui/keys.js, and this module asks it.
 //
-//   W A S D or the arrow keys   move (forward, left, back, right)
-//   E and Q                     up and down (free mode)
-//   Shift                       ten times faster
-//   1 2 3 4                     orbit, walk, drive, free
-//   Home or H                   the start view
-//   (whenever the mode becomes orbit, by a key, a button or Home, the mouse capture is given back)
-//   mouse                       orbit mode: drag to turn round the pivot, wheel to move in and out;
-//                               walk, drive, free: click to capture the mouse (Esc gives it back),
-//                               move to look; free mode: the wheel scales the speed
+//   held keys       the table says which keys are movement keys (`keys.held`); they are held down here, and read as intents
+//   other keys      handed to `keys.key(event)`, which runs the action of the key's row
+//   pointer lock    walk, drive, free: a click on the view captures the mouse, and moving it looks round; Esc gives it back
+//   clicks, drags   for each button: a press that ends within CLICK_DRAG_PIXELS of where it began is a click, one that goes
+//                   farther is a drag from then on; both are handed to `keys.pointer(gesture)`:
+//                     { type: 'click', button, x, y, shift, ctrl, alt, mode }
+//                     { type: 'drag', phase: 'start' | 'move' | 'end', button, dx, dy, x, y, shift, ctrl, alt, mode }
+//                   (the first drag event carries the distance since the press, so no movement is lost)
+//   wheel           handed to the fly camera (dolly, or the speed in free)
 //
-// Every key that is down is forgotten when the window loses focus, the page is hidden or the pointer
-// lock ends, so no key can stay "held" after its release went to another window.
+// Every key that is down is forgotten when the window loses focus, the page is hidden or the pointer lock ends, so no key
+// can stay "held" after its release went to another window. Under a pointer lock no click or drag is reported.
 
 import { isBroken } from '../core/testhooks.js';
 import { noIntents } from '../core/flycam.js';
 
-export const MOVE_KEYS = Object.freeze({
-  KeyW: 'forward', ArrowUp: 'forward',
-  KeyS: 'back', ArrowDown: 'back',
-  KeyA: 'left', ArrowLeft: 'left',
-  KeyD: 'right', ArrowRight: 'right',
-  KeyE: 'up', KeyQ: 'down',
-});
-export const MODE_KEYS = Object.freeze({
-  Digit1: 'orbit', Numpad1: 'orbit',
-  Digit2: 'walk', Numpad2: 'walk',
-  Digit3: 'drive', Numpad3: 'drive',
-  Digit4: 'free', Numpad4: 'free',
-});
-export const HOME_KEYS = Object.freeze(['Home', 'KeyH']);
-const ORBIT_RADIANS_PER_PIXEL = 0.005;
+/** A press that moves this many pixels or more is a drag; one that ends nearer its start is a click. */
+export const CLICK_DRAG_PIXELS = 4;
 
 /** True when the key press belongs to a form control (the camera list, the file picker), not to the camera. */
-function typingTarget(t) {
+export function typingTarget(t) {
   if (isBroken('input-typing-captured')) return false; // planted break: keys typed in a form control move the camera
   const tag = t && t.tagName;
   return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || !!(t && t.isContentEditable);
@@ -59,20 +46,21 @@ function typingTarget(t) {
  * @param {HTMLElement} el the canvas
  * @param {object} opts
  * @param {() => string} opts.mode the camera mode now
- * @param {{ orbit(dAzimuth: number, dElevation: number): void, wheel(deltaY: number): void }} opts.flycam
- * @param {(mode: string) => void} opts.onMode a mode was chosen (by a key; the page's buttons call `chooseMode`)
- * @param {() => void} opts.onHome the start view was chosen (by a key; the page's button calls `goHome`)
+ * @param {{ wheel(deltaY: number): void }} opts.flycam
+ * @param {{ held(ev: object): string | null, key(ev: object): boolean, pointer(g: object): boolean }} opts.keys the registry (src/ui/keys.js)
+ * @param {(mode: string) => void} opts.onMode a camera mode was chosen (through `chooseMode`, which the page's buttons and keys call)
+ * @param {() => void} opts.onHome the start view was chosen (through `goHome`)
  * @param {() => void} opts.onChange called after each input (to wake the frame loop)
  * @param {EventTarget} [opts.keyTarget] where key and blur events arrive (the window)
  * @param {Document} [opts.doc] the document (pointer lock, visibility)
- * @returns {{ read(): object, active(): boolean, release(): void, leaveLock(): void, chooseMode(mode: string): void, goHome(): void, dispose(): void }}
+ * @returns {{ read(): object, active(): boolean, locked(): boolean, release(): void, leaveLock(): void, chooseMode(mode: string): void, goHome(): void, dispose(): void }}
  */
-export function wireInput(el, { mode, flycam, onMode, onHome, onChange, keyTarget = window, doc = document }) {
-  const down = new Set(); // codes of the movement keys that are down
+export function wireInput(el, { mode, flycam, keys, onMode, onHome, onChange, keyTarget = window, doc = document }) {
+  const down = new Map(); // code of each held key that is down -> its intent
   let fast = false;
   let lookDx = 0;
   let lookDy = 0;
-  let drag = null;
+  const presses = new Map(); // button -> { id, x0, y0, x, y, dragging, shift, ctrl, alt }
   const locked = () => doc.pointerLockElement === el;
 
   const release = () => {
@@ -98,18 +86,17 @@ export function wireInput(el, { mode, flycam, onMode, onHome, onChange, keyTarge
   };
 
   const keydown = (ev) => {
-    if (ev.ctrlKey || ev.altKey || ev.metaKey || typingTarget(ev.target)) return;
-    fast = !!ev.shiftKey && !isBroken('input-modifier-ignored'); // planted break: the modifier does nothing
-    if (ev.code in MOVE_KEYS) {
+    if (typingTarget(ev.target)) return;
+    if (!(ev.ctrlKey || ev.altKey || ev.metaKey)) fast = !!ev.shiftKey && !isBroken('input-modifier-ignored'); // planted break: the modifier does nothing
+    const intent = keys.held(ev);
+    if (intent) {
       ev.preventDefault();
-      down.add(ev.code);
+      down.set(ev.code, intent);
       onChange();
-    } else if (ev.code in MODE_KEYS) {
-      if (!ev.repeat) chooseMode(MODE_KEYS[ev.code]);
-    } else if (HOME_KEYS.includes(ev.code)) {
-      if (!ev.repeat) goHome();
     } else if (ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') {
       onChange();
+    } else {
+      keys.key(ev);
     }
   };
   const keyup = (ev) => {
@@ -126,13 +113,41 @@ export function wireInput(el, { mode, flycam, onMode, onHome, onChange, keyTarge
   const lockChange = () => { if (!locked()) forget(); };
   const hidden = () => { if (doc.visibilityState === 'hidden') forget(); };
 
+  const gesture = (p, button, more) => ({ button, x: p.x, y: p.y, shift: p.shift, ctrl: p.ctrl, alt: p.alt, mode: mode(), ...more });
+  const report = (g) => { keys.pointer(g); onChange(); };
+
   const pointerdown = (ev) => {
-    if (ev.button !== 0) return;
-    if (mode() === 'orbit') {
-      drag = { x: ev.clientX, y: ev.clientY, id: ev.pointerId };
-      el.setPointerCapture(ev.pointerId);
-    } else if (!locked() && el.requestPointerLock) {
-      try { const p = el.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch { /* the browser refused: no look until the next click */ }
+    if (locked() && !isBroken('input-click-under-lock')) return; // under a capture nothing is clicked or dragged (planted break: it is)
+    if (ev.button === 0 && mode() !== 'orbit') {
+      if (el.requestPointerLock) {
+        try { const p = el.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch { /* the browser refused: no look until the next click */ }
+      }
+      return;
+    }
+    presses.set(ev.button, { id: ev.pointerId, x0: ev.clientX, y0: ev.clientY, x: ev.clientX, y: ev.clientY, dragging: false, shift: !!ev.shiftKey, ctrl: !!ev.ctrlKey, alt: !!ev.altKey });
+    try { el.setPointerCapture(ev.pointerId); } catch { /* the pointer is not active (a synthetic event): the events still arrive */ }
+  };
+  /** The bit of a button in `PointerEvent.buttons` (left 1, right 2, middle 4, then 8, 16 for the side buttons). */
+  const bitOf = (button) => (button === 1 ? 4 : button === 2 ? 2 : 1 << button);
+  /** A press ends: its drag finishes, or it was a click. `ev` says where. */
+  const endPress = (button, p, ev) => {
+    presses.delete(button);
+    if (!presses.size) { try { el.releasePointerCapture(ev.pointerId); } catch { /* it was not held */ } }
+    p.x = ev.clientX;
+    p.y = ev.clientY;
+    if (p.dragging) report(gesture(p, button, { type: 'drag', phase: 'end', dx: 0, dy: 0 }));
+    else report(gesture(p, button, { type: 'click' }));
+  };
+  /**
+   * End every press of this pointer whose button is no longer down. A mouse sends pointerdown for the first button of a chord and
+   * pointerup for the last, and the buttons between arrive as pointermove carrying `buttons`, so a release is told by its bit being
+   * clear, not by which button the event names. `also`: a button the event itself says went up.
+   */
+  const endReleased = (ev, also = -1) => {
+    for (const [button, p] of [...presses]) {
+      if (ev.pointerId !== p.id) continue;
+      const gone = isBroken('release-keyed-by-button') ? button === also : button === also || !(ev.buttons & bitOf(button)); // planted break: only the button the event names is let go
+      if (gone) endPress(button, p, ev);
     }
   };
   const pointermove = (ev) => {
@@ -142,22 +157,40 @@ export function wireInput(el, { mode, flycam, onMode, onHome, onChange, keyTarge
       onChange();
       return;
     }
-    if (!drag || ev.pointerId !== drag.id) return;
-    const dx = ev.clientX - drag.x;
-    const dy = ev.clientY - drag.y;
-    drag.x = ev.clientX;
-    drag.y = ev.clientY;
-    flycam.orbit(-dx * ORBIT_RADIANS_PER_PIXEL, dy * ORBIT_RADIANS_PER_PIXEL);
-    onChange();
+    endReleased(ev);
+    const limit = isBroken('click-drag-threshold') ? 10 * CLICK_DRAG_PIXELS : CLICK_DRAG_PIXELS; // planted break: a drag of a few pixels is still a click
+    for (const [button, p] of presses) {
+      if (ev.pointerId !== p.id) continue;
+      let phase = 'move';
+      let dx = ev.clientX - p.x;
+      let dy = ev.clientY - p.y;
+      if (!p.dragging) {
+        if (Math.hypot(ev.clientX - p.x0, ev.clientY - p.y0) < limit) continue;
+        p.dragging = true;
+        phase = 'start';
+        dx = ev.clientX - p.x0;
+        dy = ev.clientY - p.y0;
+      }
+      p.x = ev.clientX;
+      p.y = ev.clientY;
+      report(gesture(p, button, { type: 'drag', phase, dx, dy }));
+    }
   };
-  const pointerup = (ev) => {
-    if (drag && ev.pointerId === drag.id) { el.releasePointerCapture(ev.pointerId); drag = null; }
+  const pointerup = (ev) => endReleased(ev, ev.button);
+  const pointercancel = (ev) => { // the browser took the pointer away: a drag ends, a press that was not yet a drag is no click
+    for (const [button, p] of [...presses]) {
+      if (ev.pointerId !== p.id) continue;
+      presses.delete(button);
+      if (p.dragging) report(gesture(p, button, { type: 'drag', phase: 'end', dx: 0, dy: 0, cancelled: true }));
+    }
   };
   const wheel = (ev) => {
     ev.preventDefault();
     flycam.wheel(ev.deltaY);
     onChange();
   };
+  const noMenu = (ev) => ev.preventDefault(); // the right button drags: no context menu
+  const noAutoscroll = (ev) => { if (ev.button === 1) ev.preventDefault(); }; // the middle button drags: no autoscroll
 
   keyTarget.addEventListener('keydown', keydown);
   keyTarget.addEventListener('keyup', keyup);
@@ -167,14 +200,16 @@ export function wireInput(el, { mode, flycam, onMode, onHome, onChange, keyTarge
   el.addEventListener('pointerdown', pointerdown);
   el.addEventListener('pointermove', pointermove);
   el.addEventListener('pointerup', pointerup);
-  el.addEventListener('pointercancel', pointerup);
+  el.addEventListener('pointercancel', pointercancel);
+  el.addEventListener('mousedown', noAutoscroll);
+  el.addEventListener('contextmenu', noMenu);
   el.addEventListener('wheel', wheel, { passive: false });
 
   return {
     /** The intents of this moment; the mouse movement is handed over once. */
     read() {
       const out = noIntents();
-      for (const code of down) out[MOVE_KEYS[code]] = true;
+      for (const intent of down.values()) out[intent] = true;
       out.fast = fast;
       out.lookDx = lookDx;
       out.lookDy = lookDy;
@@ -184,6 +219,8 @@ export function wireInput(el, { mode, flycam, onMode, onHome, onChange, keyTarge
     },
     /** A key is held or the mouse moved: the frame loop must keep running. */
     active() { return down.size > 0 || lookDx !== 0 || lookDy !== 0; },
+    /** Is the mouse captured (walk, drive, free)? */
+    locked,
     release,
     leaveLock,
     chooseMode,
@@ -197,7 +234,9 @@ export function wireInput(el, { mode, flycam, onMode, onHome, onChange, keyTarge
       el.removeEventListener('pointerdown', pointerdown);
       el.removeEventListener('pointermove', pointermove);
       el.removeEventListener('pointerup', pointerup);
-      el.removeEventListener('pointercancel', pointerup);
+      el.removeEventListener('pointercancel', pointercancel);
+      el.removeEventListener('mousedown', noAutoscroll);
+      el.removeEventListener('contextmenu', noMenu);
       el.removeEventListener('wheel', wheel);
     },
   };
