@@ -31,7 +31,8 @@ The buttons at the top choose the camera mode; the keys 1 to 4 do the same.
 - Walk and Drive follow the ground under you and glide over steps. Walls are not solid yet: you can walk and fly through them.
 - Choosing Walk or Drive from Orbit or Free puts you on the ground under the middle of the picture, looking the same way with the view levelled; if that is a wall you stand one metre in front of it, and if it is a roof you stand on the roof. When the middle of the picture is the sky you start under the point Orbit was turning round. Switching between Walk and Drive does not move you.
 - Home (button or the Home key) returns to the start view. The list of cameras cuts to a camera of the file, by the name of its node.
-- The Frame timer shows the view mode, the mode, the speed, the eye height above the ground, what the ground check costs, and the GPU time of every pass the view mode draws with.
+- The Frame timer shows the view mode, the mode, the speed, the eye height above the ground, what the ground check costs, and the GPU time of every pass the view mode draws with (with `?reuse=1`, the GPU index row is the pass that lays out the vertex indices).
+- Add `?reuse=1` to the address to turn vertex reuse on: Flat, Solid and Debug then draw each vertex that a cluster's triangles share once, from an index stream built every frame, and the picture is the same byte for byte. Wire, Wire over Flat, the wire overlay and picking are not changed by it. It is off by default: it needs GPU memory for a table and a stream per file and a little time at load; a file too big for it is drawn the usual way.
 
 ### View modes
 

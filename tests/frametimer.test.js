@@ -94,4 +94,20 @@ export const tests = [
       ctx.eq(row(timerRows(stats({})), 'GPU total'), undefined, 'and none before the first timed frame');
     },
   },
+  {
+    name: 'frame timer: the index passes of vertex reuse add up in a row of their own that is there only when one ran, and are not an extra line; the total counts them',
+    break: 'frametimer-index-row-missing',
+    rule: async (ctx) => {
+      const base = { cull: 0.5, draw: 2, pyramid0: 1, pyramid: 0.25, cull2: 0.25, draw2: 0.5 };
+      const on = timerRows({ ...stats({ ...base, index: 0.5, index2: 0.25 }), viewMode: 'flat' });
+      ctx.eq(row(on, 'GPU index'), '0.750 ms', 'the two index passes added');
+      ctx.eq(row(on, 'GPU total'), '5.25 ms', 'the total has them');
+      ctx.eq(on.filter((r) => /index/i.test(r[0])).length, 1, 'one row names the index passes: not one line for each pass as well');
+      ctx.eq(row(timerRows(stats({ ...base, index: 0.5, index2: null })), 'GPU index'), '0.500 ms', 'phase 1 only (nothing to cull in phase 2)');
+      const off = timerRows(stats(base));
+      ctx.eq(row(off, 'GPU index'), undefined, 'without reuse the overlay has no index row');
+      ctx.eq(row(timerRows(stats(null)), 'GPU index'), undefined, 'and none without timestamps');
+      ctx.eq(row(timerRows(stats({ ...base, index: null, index2: null })), 'GPU index'), undefined, 'and none for passes that did not run');
+    },
+  },
 ];

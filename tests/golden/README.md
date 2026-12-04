@@ -12,9 +12,9 @@ A GPU with no stored set **fails** the test ("no golden for this GPU"); it never
 
 ## When the pin test fails
 
-Re-record from the tag `flat-pin`, on the machine where the test failed:
+Re-record from the tag `flat-pin-2`, on the machine where the test failed:
 
-1. Make a worktree of the tag `flat-pin` (outside the repository's own folders).
+1. Make a worktree of the tag `flat-pin-2` (outside the repository's own folders).
 2. In it: `python -I tools/golden.py record --out <scratch folder> --note "<why>"`
    (for the other adapter add `--chrome-arg=--use-adapter-luid=<high>,<low>`).
 3. `python -I tools/golden.py compare <scratch folder>/<key> tests/golden/<key>`
@@ -26,6 +26,6 @@ Re-record from the tag `flat-pin`, on the machine where the test failed:
   set alone, never together with a code change.
 
 A text hash that fails is always our code (the tag's text is the pinned text): fix the code, or, if the
-change of Flat's shader is wanted, say so in the commit and re-record every set with `--write-text`.
+change of Flat's shader is wanted, say so in the commit and re-record every set with `--write-text`. Each change of Flat's shader text gets the next tag (`flat-pin-3`, ...); the newest tag is the pinned text.
 
 To run the pin test on another adapter of a machine: `python -I tools/golden.py test --chrome-arg=--use-adapter-luid=<high>,<low>`.

@@ -15,7 +15,8 @@
 // The viewer page (index.html): opens a GLB from a file picker, drag and drop, or ?file=<url>,
 // draws it in the view mode chosen in the top bar (Flat, the plain picture, by default; the others are listed there), and lets you
 // orbit, walk, drive and fly through it (see the Help panel). The keys and mouse routes are the table in keys.js.
-// Address options: ?file=<url>, ?msaa=1 (no multisampling), ?occlusion=0 (no occlusion culling).
+// Address options: ?file=<url>, ?msaa=1 (no multisampling), ?occlusion=0 (no occlusion culling), ?reuse=1 (vertex reuse: Flat, Solid and Debug draw each
+// shared vertex once, from an index stream; a table is built at load, so it costs GPU memory and a little load time; off by default).
 // A file opened with a file handle (the picker, a drop, or "Reopen"), or served by the helper at /file, is watched:
 // when it is saved again the new version replaces the old one (src/core/watch.js decides when the file is
 // settled and src/platform/live.js finds the change; the frame swaps the scene in).
@@ -336,18 +337,20 @@ async function start() {
   const timing = gpu.timestamps ? new TimestampRing(gpu.device, TIMED_PASSES) : null;
   const probeTiming = gpu.timestamps ? new TimestampRing(gpu.device, ['cull', 'draw']) : null;
   const options = new URLSearchParams(location.search);
+  const reuse = options.get('reuse') === '1'; // vertex reuse: the scene builds the canonical table at load and the renderers draw indexed (cull.js, scene.js)
   let modeBar = null; // made once the frame exists; the Debug renderer asks it which view to draw
   const frame = await createFrame({
     device: gpu.device, shaders, format, msaa: options.get('msaa') === '1' ? 1 : 4, occlusion: options.get('occlusion') !== '0', timing, probeTiming, mem: gpu.mem,
+    sceneOptions: { canonTable: reuse, onReuseOff: addNotice },
     onNotice: addNotice,
     // the renderers: the first is shown first, the others are made in the background; one line each (Wire, Solid, Lit ... are added here)
     renderers: {
-      flat: createFlatRenderer,
-      solid: createSolidRenderer,
+      flat: () => createFlatRenderer({ reuse }),
+      solid: () => createSolidRenderer({ reuse }),
       lit: () => createLitRenderer(),
       wire: createWireRenderer,
       wireflat: createWireFlatRenderer,
-      debug: () => createDebugRenderer({ view: () => (modeBar ? modeBar.debugView() : DEBUG_VIEWS[0].name) }),
+      debug: () => createDebugRenderer({ reuse, view: () => (modeBar ? modeBar.debugView() : DEBUG_VIEWS[0].name) }),
     },
   });
   app.frame = frame;

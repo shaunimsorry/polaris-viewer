@@ -27,6 +27,11 @@
 // The colours are display values written as they are (no output transform). hashColour and depthBand have the same
 // text in JavaScript (src/render/debug/index.js), which the picture tests compare against.
 
+// An indexed draw (vertex reuse, `INDEXED`, a pipeline constant) is one instance whose vertex index is the culler's index stream entry: the work item is
+// vi / DRAW_SLOTS and the slot (the cluster's canonical slot) vi % DRAW_SLOTS. Every id below belongs to the work item (its cluster, node, material, number),
+// never to the slot, as a shared vertex needs.
+override INDEXED: bool = false;
+
 @group(2) @binding(0) var<storage, read> lists: array<u32>;
 @group(2) @binding(1) var<uniform> bucket: vec4u; // x: first entry of this bucket's list, y: view, z: phase (0 first, 1 second, 2 the only one)
 
@@ -73,8 +78,10 @@ fn depthBand(d: f32) -> vec3f {
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-  let wi = lists[bucket.x + ii];
-  let cv = clusterVertex(wi, vi);
+  var wi = 0u;
+  var slot = vi;
+  if (INDEXED) { wi = vi / DRAW_SLOTS; slot = vi % DRAW_SLOTS; } else { wi = lists[bucket.x + ii]; }
+  let cv = clusterVertex(wi, slot);
   var o: VOut;
   if (!cv.ok) {
     o.pos = vec4f(2.0, 2.0, 2.0, 1.0); // outside the clip volume: the triangle is dropped

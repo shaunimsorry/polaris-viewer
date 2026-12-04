@@ -13,9 +13,11 @@
 // limitations under the License.
 
 // Vertex reuse, the core (brief 39): the canonical slot table built at load and the index stream a Culler makes each frame
-// (team/notes/vertex-reuse-design.md). Nothing here draws indexed: the renderers still draw non-indexed. The table is compared
-// with a CPU reference, the stream with the CPU expansion of the lists the cull read back, and the vertex stage's view of the
-// two (the same vertex, the same clipping) is run on the GPU.
+// (team/notes/vertex-reuse-design.md). Almost nothing here draws indexed: Flat is asked for the stream (`indexedFlat`) but draws the plain way;
+// the renderers that draw indexed are tests/indexed.test.js's. The table is compared with a CPU reference, the stream with the CPU expansion of
+// the lists the cull read back, and the vertex stage's view of the two (the same vertex, the same clipping) is run on the GPU. Brief 40 added the
+// rules that make the core safe to switch on: the stream made at load inside an out-of-memory scope, the stamp of phase 1, the guards, the pipelines
+// made only when the table is on, the flags of a frame that makes no index pass.
 
 import { makeFrame, openBytes, readBuffer } from './lib/engine.js';
 import { GlbWriter } from './lib/glbwriter.js';
@@ -113,18 +115,61 @@ function canonicalOf(idx, first, tri) {
   return out;
 }
 
-/** The index numbers of every primitive of the scene by prims-table slot (a non-indexed primitive: 0, 1, 2 ...). */
+/** The triangle list of a strip (mode 5) or a fan (mode 6) of `count` index numbers, `at(k)` the vertex of number k (glTF 2.0, 3.7.2.1; written here again, not taken from scene.js). */
+function listOf(mode, count, at) {
+  const out = [];
+  for (let i = 0; i + 2 < count; i++) {
+    if (mode === 5) out.push(...(i % 2 === 0 ? [at(i), at(i + 1), at(i + 2)] : [at(i), at(i + 2), at(i + 1)]));
+    else out.push(at(i + 1), at(i + 2), at(0));
+  }
+  return Uint32Array.from(out);
+}
+
+/** The index numbers of every primitive of the scene by prims-table slot, as the draw sees them: a non-indexed list 0, 1, 2 ...; a strip or a fan as its triangle list. */
 function indexArrays(scene, bin) {
-  const T = scene.tables;
   const prims = primitivesInOrder(scene);
   if (prims.length !== scene.primSlots.length) throw new Error('the test file has a primitive that is not drawn');
   const bySlot = new Map();
   prims.forEach((p, i) => {
-    const slot = scene.primSlots[i];
-    if (p.indices >= 0) bySlot.set(slot, readAccessor(scene.model, p.indices, bin));
-    else bySlot.set(slot, Uint32Array.from({ length: T.prims.u32[slot * 8 + 4] }, (_, k) => k));
+    const raw = p.indices >= 0 ? readAccessor(scene.model, p.indices, bin) : null;
+    const at = (k) => (raw ? raw[k] : k);
+    const n = p.usableCount;
+    bySlot.set(scene.primSlots[i], p.mode === 4 ? Uint32Array.from({ length: n }, (_, k) => at(k)) : listOf(p.mode, n, at));
   });
   return bySlot;
+}
+
+/**
+ * Primitives that are converted on the CPU or are read in a form the GPU cannot take as it is: a strip of 300 vertices and a fan of 200 (both
+ * non-indexed, 298 and 198 triangles: 3 and 2 clusters), a strip with 8-bit indices that repeat vertices, a fan with 16-bit indices, and a grid of
+ * triangles with 8-bit indices (200 triangles). Every vertex of a strip or a fan is used by several triangles.
+ */
+function convertedFile() {
+  const w = new GlbWriter();
+  const mat = material(w, [0.6, 0.6, 0.3]);
+  const box = (pos) => { const min = [Infinity, Infinity, Infinity]; const max = [-Infinity, -Infinity, -Infinity]; for (let k = 0; k < pos.length; k += 3) for (let c = 0; c < 3; c++) { min[c] = Math.min(min[c], pos[k + c]); max[c] = Math.max(max[c], pos[k + c]); } return { min, max }; };
+  const prim = (pos, mode, indices) => {
+    const attributes = { POSITION: w.accessor(pos, 'VEC3', { ...box(pos), target: 34962 }) };
+    return w.mesh([{ attributes, mode, material: mat, ...(indices ? { indices: w.accessor(indices, 'SCALAR', { target: 34963 }) } : {}) }]);
+  };
+  const nodes = [];
+  const place = (mesh, x) => nodes.push(w.node({ mesh, translation: [x, 0, 0] }));
+  const strip = new Float32Array(300 * 3);
+  for (let i = 0; i < 300; i++) strip.set([(i >> 1) * 0.5, i & 1, 0.2 * Math.sin(i)], i * 3);
+  place(prim(strip, 5), 0);
+  const fan = new Float32Array(200 * 3);
+  for (let i = 1; i < 200; i++) fan.set([Math.cos(i * 0.03), Math.sin(i * 0.03), 0], i * 3);
+  place(prim(fan, 6), 200);
+  const small = new Float32Array(40 * 3);
+  for (let i = 0; i < 40; i++) small.set([(i >> 1) * 0.5, i & 1, 0.1 * (i % 5)], i * 3);
+  const zig = [];
+  for (let i = 0; i < 40; i++) zig.push(i);
+  zig.splice(10, 0, 9, 8); // repeats vertices: a restart-like shuffle inside the strip
+  place(prim(small, 5, Uint8Array.from(zig)), 400);
+  place(prim(fan.subarray(0, 60 * 3), 6, Uint16Array.from([0, 5, 9, 12, 15, 20, 21, 22, 40, 41, 59])), 600);
+  place(addMesh(w, gridData(10, 5), { material: mat, indexArray: Uint8Array }), 800);
+  w.scene(nodes);
+  return w.build();
 }
 
 /** The reference rows of clusters [first, first + count): `Map` of cluster slot to its 384 canonical slots, from the CPU mirror of the cluster table. */
@@ -229,6 +274,51 @@ async function motion(env) {
   env.frame.camera.setView(view(30));
   await draw(env);
 }
+
+/** The out-of-memory case: the GPU fails the scope of the table and the stream (and no other); nothing may be made outside that scope. */
+const oomRule = async (ctx) => {
+  const env = await makeFrame(ctx, { occlusion: true, sceneOptions: { canonTable: true }, renderers: { flat: indexedFlat } });
+  const dev = env.device;
+  const fake = { on: false };
+  const scopes = []; // for each scope open: is it one that the test makes fail
+  const made = []; // the buffers of the table and the stream
+  const outside = []; // buffers of the table or the stream made while no scope that the test makes fail is open
+  const push = dev.pushErrorScope.bind(dev);
+  const pop = dev.popErrorScope.bind(dev);
+  const create = dev.createBuffer.bind(dev);
+  dev.pushErrorScope = (filter) => { scopes.push(fake.on && filter === 'out-of-memory'); return push(filter); };
+  dev.popErrorScope = async () => { const injected = scopes.pop(); const real = await pop(); return injected ? { message: 'injected: out of memory' } : real; };
+  dev.createBuffer = (desc) => {
+    const b = create(desc);
+    if (desc.label === 'canonical slot table' || desc.label === 'index stream') {
+      if (fake.on && !scopes.includes(true)) outside.push(desc.label);
+      const state = { label: desc.label, destroyed: false };
+      const d = b.destroy.bind(b);
+      b.destroy = () => { state.destroyed = true; d(); };
+      made.push(state);
+    }
+    return b;
+  };
+  try {
+    const { model, bin } = await loadGlb(reuseFile(), { readBin: true });
+    await env.frame.load(model, bin, (phase) => { fake.on = phase === 'upload'; }); // the scope of the table and the stream is the next one pushed
+    const scene = env.frame.scene;
+    ctx.assert(scene.numWork > 0, 'the file is loaded');
+    ctx.eq(made.map((m) => m.label).join(', '), 'canonical slot table, index stream', 'both buffers were made');
+    ctx.eq(scene.reuse, null, 'the scene\'s table after an out-of-memory error');
+    ctx.assert(made.every((m) => m.destroyed), 'the buffers that were made are freed');
+    ctx.eq(outside.join(', '), '', 'buffers made outside the out-of-memory scope');
+    env.frame.camera.setView(view(0));
+    await draw(env);
+    ctx.assert(env.frame.culler.draws(1).index === null, 'no indexed draw');
+    ctx.assert(!!env.frame.culler.draws(1).args, 'the non-indexed draw is there');
+  } finally {
+    delete dev.pushErrorScope;
+    delete dev.popErrorScope;
+    delete dev.createBuffer;
+    env.done();
+  }
+};
 
 export const tests = [
   {
@@ -597,6 +687,295 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
         await draw(env);
         ctx.assert(env.frame.culler.draws(1).index === null, 'no indexed draw');
       } finally { env.done(); }
+    },
+  },
+  {
+    name: 'reuse: the index stream is made at load with the table, sized for every work item, and a frame does not make another',
+    break: 'reuse-stream-lazy',
+    rule: async (ctx) => {
+      const { env, scene } = await open(ctx, { occlusion: true });
+      try {
+        const stream = scene.reuse.stream;
+        ctx.assert(stream !== null, 'the stream exists after the load, before any frame');
+        ctx.eq(stream.size, scene.numWork * 1536, 'bytes of the stream: 1,536 per work item');
+        ctx.eq(scene.reuse.writer, null, 'nobody has written it yet');
+        env.frame.camera.setView(view(0));
+        await draw(env);
+        ctx.assert(scene.reuse.stream === stream, 'the frame wrote the stream of the load');
+        ctx.assert(env.frame.culler.draws(1).index !== null, 'and offers it');
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'reuse: when the GPU runs out of memory making the table or the stream the scene loads without them and draws non-indexed, and what was made is freed',
+    break: 'reuse-oom-kept',
+    rule: oomRule,
+  },
+  {
+    name: 'reuse: the table and the stream are both made inside the out-of-memory scope, so a stream made after it closes fails the test',
+    break: 'reuse-stream-outside-scope',
+    rule: oomRule,
+  },
+  {
+    name: 'reuse: a made Culler that culls between the view\'s two phases overwrites the start of phase 1\'s indices, so after phase 2 the view offers phase 2 and not phase 1',
+    break: 'reuse-phase1-stamp-ignored',
+    rule: async (ctx) => {
+      const { env } = await open(ctx, { occlusion: true });
+      try {
+        const f = env.frame;
+        const culler = f.culler;
+        const made = f.makeCuller({ role: 'shadow0', indexed: true });
+        await made.ready;
+        await motion(env); // the history (phase 1 is not empty) and the frame uniform
+        const cull = { scene: f.scene, frameGroup: f.frameGroup, timing: null };
+        const encodeFrame = (between) => {
+          const enc = env.device.createCommandEncoder();
+          culler.encodeFirst(enc, cull);
+          culler.buildPyramid(enc);
+          if (between) {
+            made.write(f.camera, f.look, f.size);
+            made.culler.encode(enc, { scene: f.scene, frameGroup: made.frameGroup, timing: null });
+          }
+          culler.encodeSecond(enc, cull);
+          env.device.queue.submit([enc.finish()]);
+        };
+        encodeFrame(false);
+        ctx.assert(culler.draws(1).index !== null && culler.draws(2).index !== null, 'with nobody in between both phases offer the stream');
+        encodeFrame(true);
+        ctx.assert(culler.draws(2).index !== null, 'phase 2 was written last by the view: it offers the stream');
+        ctx.assert(culler.draws(1).index === null, 'phase 1\'s range was overwritten by the other Culler: the view does not offer it');
+        ctx.assert(made.culler.draws(1).index === null, 'and the made Culler, which is not the last writer, offers nothing either');
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'reuse: a scene without the table compiles no table kernel and no index pass; with it a Culler that never asks indexed (the probe, a made Culler) builds neither, and the view builds both after its first indexed frame',
+    break: 'reuse-pipelines-always',
+    rule: async (ctx) => {
+      const dev = (await ctx.gpu()).device;
+      const labelsOf = async (canonTable) => {
+        const labels = [];
+        const hook = (name) => { const real = dev[name].bind(dev); dev[name] = (desc) => { labels.push(desc.label || ''); return real(desc); }; };
+        hook('createComputePipelineAsync');
+        hook('createComputePipeline');
+        let env = null;
+        let before = null;
+        try {
+          env = await makeFrame(ctx, { device: dev, occlusion: true, sceneOptions: { canonTable }, renderers: { flat: indexedFlat } });
+          await openBytes(env.frame, reuseFile());
+          await env.frame.ensureProbe();
+          const made = env.frame.makeCuller({ role: 'shadow0', indexed: true });
+          await made.ready;
+          before = labels.slice();
+          env.frame.camera.setView(view(0));
+          await draw(env);
+          if (canonTable) ctx.assert(env.frame.culler.draws(1).index !== null, 'the view\'s frame is drawn indexed');
+        } finally {
+          delete dev.createComputePipelineAsync;
+          delete dev.createComputePipeline;
+          if (env) env.done();
+        }
+        return { before, after: labels };
+      };
+      const reuseOnly = ['cull indexArgs', 'cull expand', 'cluster canonical slots'];
+      const count = (list, name) => list.filter((l) => l === name).length;
+      const off = await labelsOf(false);
+      for (const name of ['cluster bounds', 'cull flag', 'cull compact']) ctx.assert(off.after.includes(name), `without the table "${name}" is still compiled (${off.after.join(', ')})`);
+      for (const name of reuseOnly) ctx.assert(!off.after.includes(name), `without the table "${name}" is not compiled (${count(off.after, name)} times)`);
+      const on = await labelsOf(true);
+      ctx.assert(on.before.includes('cluster canonical slots'), 'with the table the table kernel is compiled at load');
+      for (const name of ['cull indexArgs', 'cull expand']) {
+        ctx.eq(count(on.before, name), 0, `"${name}" before any indexed frame (the view, the probe and the made Culler have not asked)`);
+        ctx.eq(count(on.after, name), 1, `"${name}" after the view's first indexed frame (the view only)`);
+      }
+    },
+  },
+  {
+    name: 'reuse: a work count that would put an index at the restart value gets no table, at plan time and when the work has grown; the largest one that fits still has one',
+    break: 'reuse-restart-guard-off',
+    rule: async (ctx) => {
+      const { env, scene } = await open(ctx, { occlusion: true });
+      const dev = env.device;
+      const real = dev.createBuffer.bind(dev);
+      const huge = (k) => (k === 'maxBufferSize' || k === 'maxStorageBufferBindingSize' ? 2 ** 50 : undefined);
+      // the buffers a work count that big would ask for are made 16 bytes: the guard is what is looked at, not the memory
+      dev.createBuffer = (desc) => real(desc.label === 'index stream' || desc.label === 'canonical slot table' ? { ...desc, size: 16 } : desc);
+      Object.defineProperty(dev, 'limits', { configurable: true, value: new Proxy(dev.limits, { get: (t, k) => huge(k) ?? Reflect.get(t, k, t) }) });
+      const work = scene.info.work;
+      try {
+        const largest = Math.floor(0xffffffff / SLOTS); // numWork * 384 - 1 < 0xffffffff
+        await scene._planReuse(10, largest);
+        ctx.assert(scene.reuse !== null, `${largest} work items: the largest index is ${largest * SLOTS - 1}, below the restart value`);
+        await scene._planReuse(10, largest + 1);
+        ctx.eq(scene.reuse, null, `${largest + 1} work items: the largest index is the restart value`);
+        await scene._planReuse(10, 100);
+        ctx.assert(scene.reuse !== null, 'a small work count has a table again');
+        scene.info.work = largest + 1; // the work grew past it since the load
+        ctx.eq(scene.indexStream(), null, 'the stream of a scene that grew past the guard');
+      } finally {
+        scene.info.work = work;
+        delete dev.createBuffer;
+        delete dev.limits;
+        env.done();
+      }
+    },
+  },
+  {
+    name: 'reuse: a stream that the work has outgrown is not touched by a frame: no indexed draw that frame, the stream is not destroyed, and no validation error',
+    break: 'reuse-stream-remade-midframe',
+    rule: async (ctx) => {
+      const { env, scene } = await open(ctx, { occlusion: true });
+      const dev = env.device;
+      try {
+        const r = scene.reuse;
+        const old = r.stream;
+        const state = { destroyed: false };
+        const d = old.destroy.bind(old);
+        old.destroy = () => { state.destroyed = true; d(); };
+        const work = scene.info.work;
+        ctx.assert(scene.indexStream() === r, 'a stream that is big enough is offered');
+        scene.info.work = work + 5; // fake: a job grew the work and did not remake the stream
+        ctx.eq(scene.indexStream(), null, 'a stream that is too small is not offered');
+        ctx.assert(r.stream === old && !state.destroyed, 'and it is neither destroyed nor remade there');
+        dev.pushErrorScope('validation');
+        env.frame.camera.setView(view(0));
+        await draw(env);
+        await draw(env);
+        const error = await dev.popErrorScope();
+        ctx.eq(error ? error.message : null, null, 'the validation error of the frames');
+        ctx.assert(state.destroyed === false && r.stream === old, 'the frames left the stream alone');
+        ctx.assert(env.frame.culler.draws(1).index === null && !!env.frame.culler.draws(1).args, 'the frame is drawn non-indexed');
+        scene.info.work = work;
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'reuse: an edit whose table no longer fits a storage binding drops the table and the stream, and the scene goes on non-indexed',
+    break: 'reuse-table-grown-past-limit',
+    rule: async (ctx) => {
+      const { env, scene, info } = await open(ctx, { occlusion: true });
+      const dev = env.device;
+      try {
+        const T = scene.tables;
+        const old = scene.reuse;
+        const watch = (buffer) => { const state = { destroyed: false }; const d = buffer.destroy.bind(buffer); buffer.destroy = () => { state.destroyed = true; d(); }; return state; };
+        const canon = watch(old.canon);
+        const stream = watch(old.stream);
+        const prim = T.clusters.u32[info.firstCluster * 12 + 8];
+        const first = T.clusters.alloc(3);
+        for (let k = 0; k < 3; k++) { T.clusters.u32[(first + k) * 12 + 3] = 0; T.clusters.u32[(first + k) * 12 + 7] = 4; T.clusters.u32[(first + k) * 12 + 8] = prim; }
+        scene.flush();
+        ctx.assert((first + 3) * 768 > old.canon.size, 'the new clusters lie past the table');
+        const limit = old.canon.size + 1; // room for the table as it is, not for the grown one
+        Object.defineProperty(dev, 'limits', { configurable: true, value: new Proxy(dev.limits, { get: (t, k) => (k === 'maxBufferSize' || k === 'maxStorageBufferBindingSize' ? limit : Reflect.get(t, k, t)) }) });
+        await scene.addClusters(first, 3);
+        ctx.eq(scene.reuse, null, 'the scene\'s table after the edit');
+        ctx.assert(canon.destroyed && stream.destroyed, 'the table and the stream are freed');
+        delete dev.limits;
+        env.frame.camera.setView(view(0));
+        await draw(env);
+        ctx.assert(env.frame.culler.draws(1).index === null, 'the next frame is drawn non-indexed');
+      } finally {
+        delete dev.limits;
+        env.done();
+      }
+    },
+  },
+  {
+    name: 'reuse: the table of strips, fans, 8-bit and 16-bit indices that the load converts or reads in another form equals the CPU reference',
+    break: 'reuse-canon-wrong',
+    rule: async (ctx) => {
+      const { env, scene, rows, info } = await open(ctx, { occlusion: true, bytes: convertedFile() });
+      try {
+        ctx.eq(scene.info.skipped.length, 0, `nothing of the file is skipped (${scene.info.skipped.join('; ')})`);
+        ctx.assert(info.clusters >= 9, `the file has ${info.clusters} clusters (3 + 2 + 1 + 1 + 2)`);
+        let reused = 0;
+        for (const row of rows.values()) for (let s = 0; s < SLOTS; s++) if (row[s] < s) reused++;
+        ctx.assert(reused > 600, `strips and fans use a vertex in several triangles (${reused} slots point back)`);
+        compareRows(ctx, await readTable(env, scene, scene.reuse.slots), rows, 'the table');
+        // and the stream built from it is what the draw expects
+        env.frame.camera.setView({ target: [400, 0, 0], distance: 900, azimuth: 0, elevation: 60 * deg });
+        await draw(env);
+        await draw(env);
+        await checkStream(ctx, env.frame.culler, scene, rows, { phases: 2, what: 'the stream of converted primitives' });
+      } finally { env.done(); }
+    },
+  },
+  ...[true, false].map((occlusion) => ({
+    name: `reuse: a frame that makes no index pass offers no indexed draw, whatever the frame before made [occlusion ${occlusion ? 'on' : 'off'}]`,
+    break: 'reuse-ready-not-reset',
+    rule: async (ctx) => {
+      const state = { indexed: true };
+      const switchable = () => { const r = createFlatRenderer(); r.cullOptions = () => (state.indexed ? { indexed: true } : undefined); return r; };
+      const env = await makeFrame(ctx, { occlusion, sceneOptions: { canonTable: true }, renderers: { flat: switchable } });
+      try {
+        await openBytes(env.frame, reuseFile());
+        const culler = env.frame.culler;
+        env.frame.camera.setView(view(0));
+        await draw(env);
+        await draw(env);
+        ctx.assert(culler.draws(1).index !== null, 'an indexed frame offers an indexed draw');
+        state.indexed = false; // the renderer no longer asks: no index pass in the next frame
+        await draw(env);
+        ctx.assert(culler.draws(1).index === null, 'the frame after it offers none (phase 1)');
+        if (occlusion) ctx.assert(culler.draws(2).index === null, 'and none in phase 2');
+        state.indexed = true;
+        await draw(env);
+        ctx.assert(culler.draws(1).index !== null, 'asking again brings it back');
+      } finally { env.done(); }
+    },
+  })),
+  {
+    name: 'reuse: a table buffer given to the bounds run without the table kernel is an error, not a silent skip that leaves the table zero',
+    break: 'clusters-table-without-kernel-skipped',
+    rule: async (ctx) => {
+      const env = await makeFrame(ctx, { occlusion: false, sceneOptions: { canonTable: false } });
+      let table = null;
+      try {
+        const { info } = await openBytes(env.frame, reuseFile());
+        const scene = env.frame.scene;
+        ctx.eq(scene.bounds.canonPipeline, null, 'the scene has no table kernel');
+        table = env.device.createBuffer({ label: 'test table', size: (info.firstCluster + info.clusters) * 768, usage: GPUBufferUsage.STORAGE });
+        let message = null;
+        try { await scene.bounds.run(scene, info.firstCluster, info.clusters, table); } catch (e) { message = e.message; }
+        ctx.assert(message !== null && /canonical/.test(message), `the run says why (${message})`);
+      } finally {
+        if (table) table.destroy();
+        env.done();
+      }
+    },
+  },
+  {
+    name: 'reuse: a file that cannot have the table (too many work items, a table that does not fit a storage buffer, out of memory) gives one notice line saying so',
+    break: 'reuse-fallback-silent',
+    rule: async (ctx) => {
+      const notes = [];
+      const env = await makeFrame(ctx, { occlusion: true, sceneOptions: { canonTable: true, onReuseOff: (text) => notes.push(text) } });
+      const dev = env.device;
+      const pop = dev.popErrorScope.bind(dev);
+      const real = dev.createBuffer.bind(dev);
+      let limit = 2 ** 50;
+      dev.createBuffer = (desc) => real(desc.label === 'index stream' || desc.label === 'canonical slot table' ? { ...desc, size: 16 } : desc);
+      Object.defineProperty(dev, 'limits', { configurable: true, value: new Proxy(dev.limits, { get: (t, k) => (k === 'maxBufferSize' || k === 'maxStorageBufferBindingSize' ? limit : Reflect.get(t, k, t)) }) });
+      try {
+        const { scene } = { scene: env.frame.scene };
+        await scene._planReuse(10, 100);
+        ctx.eq(notes.length, 0, 'a file that gets the table says nothing');
+        await scene._planReuse(10, Math.floor(0xffffffff / SLOTS) + 1);
+        ctx.assert(scene.reuse === null && notes.length === 1 && /^Vertex reuse is off for this file: .*work items/.test(notes[0]), `too many work items (${notes.join(' | ')})`);
+        limit = 1000;
+        await scene._planReuse(10, 100);
+        ctx.assert(scene.reuse === null && notes.length === 2 && /^Vertex reuse is off for this file: .*storage buffer/.test(notes[1]), `a table that does not fit (${notes[1]})`);
+        limit = 2 ** 50;
+        dev.popErrorScope = async () => { await pop(); return { message: 'injected: out of memory' }; };
+        await scene._planReuse(10, 100);
+        ctx.assert(scene.reuse === null && notes.length === 3 && /^Vertex reuse is off for this file: .*out of memory/.test(notes[2]), `out of memory (${notes[2]})`);
+      } finally {
+        delete dev.popErrorScope;
+        delete dev.createBuffer;
+        delete dev.limits;
+        env.done();
+      }
     },
   },
 ];

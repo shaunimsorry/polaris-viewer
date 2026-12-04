@@ -34,6 +34,24 @@ const once = (key, make) => {
 
 const SHOWN = 4;
 
+/** The pictures of `drawn` that differ from the stored ones: `[{ id, ... }]`. */
+function differing(drawn, stored) {
+  const bad = [];
+  for (const { id } of PICTURES) {
+    const d = compareBytes(drawn.get(id), stored.get(id));
+    if (d.pixels !== 0) bad.push({ id, ...d });
+  }
+  return bad;
+}
+
+/** The text of what is wrong with the pictures `bad`. */
+function describe(bad, key) {
+  const lines = bad.slice(0, SHOWN).map((b) => (b.pixels < 0
+    ? `${b.id}: ${b.got} bytes drawn, ${b.want} stored`
+    : `${b.id}: ${b.pixels} pixels differ (largest difference ${b.max}); first at x ${b.first.x}, y ${b.first.y}: drawn ${b.first.got}, stored ${b.first.want}`));
+  return `${bad.length} of ${PICTURES.length} pictures differ from the stored set "${key}":\n${lines.join('\n')}${bad.length > SHOWN ? '\n...' : ''}`;
+}
+
 export const tests = [
   {
     name: 'pin: Flat draws the stored pictures of today, every byte, on this GPU (occlusion on and off)',
@@ -56,17 +74,29 @@ export const tests = [
       const stored = await once(`pictures ${key}`, () => loadPictures(key));
       const drawn = await drawPictures(device, sceneBytes);
 
-      const bad = [];
-      for (const { id } of PICTURES) {
-        const d = compareBytes(drawn.get(id), stored.get(id));
-        if (d.pixels !== 0) bad.push({ id, ...d });
-      }
-      if (bad.length > 0) {
-        const lines = bad.slice(0, SHOWN).map((b) => (b.pixels < 0
-          ? `${b.id}: ${b.got} bytes drawn, ${b.want} stored`
-          : `${b.id}: ${b.pixels} pixels differ (largest difference ${b.max}); first at x ${b.first.x}, y ${b.first.y}: drawn ${b.first.got}, stored ${b.first.want}`));
-        ctx.assert(false, `${bad.length} of ${PICTURES.length} pictures differ from the stored set "${key}":\n${lines.join('\n')}${bad.length > SHOWN ? '\n...' : ''}`);
-      }
+      const bad = differing(drawn, stored);
+      if (bad.length > 0) ctx.assert(false, describe(bad, key));
+    },
+  },
+  {
+    name: 'pin: with vertex reuse on (the table built, Flat drawing indexed) Flat draws the same stored pictures, every byte, on this GPU',
+    break: 'indexed-slot-decode-wrong',
+    rule: async (ctx) => {
+      const { adapter, device } = await ctx.gpu();
+      const key = adapterKey(await adapterInfo(adapter));
+      const manifest = await once('manifest', loadManifest);
+      ctx.assert(manifest.sets && manifest.sets[key], `no golden for this GPU (key "${key}")`);
+      const stored = await once(`pictures ${key}`, () => loadPictures(key));
+      const sceneBytes = await once('scenes', loadSceneBytes);
+      let indexedDraws = 0;
+      const proto = GPURenderPassEncoder.prototype;
+      const real = proto.drawIndexedIndirect;
+      proto.drawIndexedIndirect = function (...args) { indexedDraws++; return real.apply(this, args); };
+      let drawn;
+      try { drawn = await drawPictures(device, sceneBytes, { reuse: true }); } finally { proto.drawIndexedIndirect = real; }
+      ctx.assert(indexedDraws > 0, 'Flat drew indexed (no indexed draw was made, so this would only repeat the first test)');
+      const bad = differing(drawn, stored);
+      if (bad.length > 0) ctx.assert(false, `with reuse on: ${describe(bad, key)}`);
     },
   },
   {

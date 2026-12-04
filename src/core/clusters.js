@@ -38,10 +38,14 @@ export function clusterCount(triangles) {
 }
 
 export class ClusterBounds {
-  /** @param {GPUDevice} device @param {{ scene: string, bounds: string }} shaders WGSL texts */
-  constructor(device, shaders) {
+  /**
+   * @param {GPUDevice} device @param {{ scene: string, bounds: string }} shaders WGSL texts
+   * @param {{ canon?: boolean }} [options] canon: the table kernel is compiled too (vertex reuse is on); off, a scene costs no pipeline for it
+   */
+  constructor(device, shaders, { canon = false } = {}) {
     this.device = device;
     this.shaders = shaders;
+    this.canon = canon || isBroken('reuse-pipelines-always'); // planted break: the table kernel is compiled for every scene
     this.pipeline = null;
     this.canonPipeline = null;
     this.layouts = null;
@@ -81,11 +85,11 @@ export class ClusterBounds {
         layout: dev.createPipelineLayout({ bindGroupLayouts: [l0, l1] }),
         compute: { module, entryPoint: 'bounds' },
       }),
-      dev.createComputePipelineAsync({
+      this.canon ? dev.createComputePipelineAsync({
         label: 'cluster canonical slots',
         layout: dev.createPipelineLayout({ bindGroupLayouts: [l0, l1c] }),
         compute: { module, entryPoint: 'canonical' },
-      }),
+      }) : null,
     ]);
     this.layouts = [l0, l1, l1c];
     this.pages = pages;
@@ -120,7 +124,8 @@ export class ClusterBounds {
     pass.setBindGroup(1, g1);
     const groups = Math.ceil(count / 64);
     pass.dispatchWorkgroups(Math.min(groups, 65535), Math.ceil(groups / 65535));
-    if (canon) { // one workgroup per cluster
+    if (canon && !this.canonPipeline && !isBroken('clusters-table-without-kernel-skipped')) throw new Error('ClusterBounds.run: a canonical table was given but the canonical kernel was not compiled (init it with the table option)'); // planted break: the table is skipped and stays all zeros
+    if (canon && this.canonPipeline) { // one workgroup per cluster
       const g1c = dev.createBindGroup({
         layout: this.layouts[2],
         entries: [{ binding: 0, resource: { buffer: scene.tables.clusters.buffer } }, { binding: 1, resource: { buffer: range } }, { binding: 2, resource: { buffer: canon } }],

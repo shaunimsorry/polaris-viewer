@@ -27,6 +27,7 @@
 // GPU, where the vertex stage is the limit: brief 31).
 
 override DOUBLE: bool = false; // the pipeline of the double-sided bucket (no culling, front faces are the counter-clockwise ones)
+override INDEXED: bool = false; // vertex reuse: one instance whose vertex index is the culler's index stream entry (work item vi / DRAW_SLOTS, canonical slot vi % DRAW_SLOTS); the overlay's pipelines are never indexed (wireBary(vi) needs the corner)
 
 struct SolidParams {   // @wire
   wire: vec4f, // x: the width of a line in pixels   // @wire
@@ -46,7 +47,10 @@ struct VOut {
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-  let cv = clusterVertex(lists[bucket.x + ii], vi);
+  var wi = 0u;
+  var slot = vi;
+  if (INDEXED) { wi = vi / DRAW_SLOTS; slot = vi % DRAW_SLOTS; } else { wi = lists[bucket.x + ii]; }
+  let cv = clusterVertex(wi, slot);
   var o: VOut;
   o.bary = wireBary(vi);   // @wire
   if (!cv.ok) {

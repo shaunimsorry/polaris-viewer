@@ -143,8 +143,9 @@ export class SharedResources {
     // The canonical table (vertex reuse) is built at load only when asked for (`sceneOptions.canonTable: true`): by default a load makes no table and no
     // stream, costs no memory or time for them, and the Cullers draw non-indexed. Planted break: the table is built by default.
     this.canonTable = opts.canonTable === true || isBroken('reuse-table-default-on');
+    this.onReuseOff = typeof opts.onReuseOff === 'function' ? opts.onReuseOff : null; // told, once per load, why a file is drawn non-indexed with the table on
     this.dummy = device.createBuffer({ label: 'pool dummy', size: 16, usage: GPUBufferUsage.STORAGE });
-    this.bounds = new ClusterBounds(device, opts.shaders);
+    this.bounds = new ClusterBounds(device, opts.shaders, { canon: this.canonTable });
     this.owner = null;
     const ro = (binding, visibility) => ({ binding, visibility, buffer: { type: 'read-only-storage' } });
     const renderEntries = [];
@@ -222,7 +223,7 @@ export class Scene {
     this.primSlots = [];
     /**
      * Vertex reuse: `canon` is the canonical slot table (768 bytes per cluster slot, built at load), `stream` the index stream (1,536 bytes per
-     * work item, made on the first indexed frame; one for the scene, written by every indexed Culler in turn), `writer` the Culler whose index
+     * work item, made at load beside the table; one for the scene, written by every indexed Culler in turn), `writer` the Culler whose index
      * pass wrote it last (a Culler's `draws().index` is null when the writer is another). Null: no table (turned off, or it did not fit), the scene
      * is drawn non-indexed.
      */
@@ -561,7 +562,7 @@ export class Scene {
     });
     this.flush();
     if (nClusters) {
-      this._planReuse(cl0 + nClusters, nWork);
+      await this._planReuse(cl0 + nClusters, nWork);
       await this.bounds.run(this, cl0, nClusters, this.reuse ? this.reuse.canon : null); // the boxes and the canonical table, one submit
     }
     mark('clusters', t0);
@@ -592,11 +593,12 @@ export class Scene {
   }
 
   /**
-   * Vertex reuse: make the canonical table for cluster slots [0, `slots`) when the table and the index stream of `numWork` work items both fit a
-   * storage binding and the largest index stays below the restart value. When they do not, there is no table (`reuse` stays null) and the scene is
-   * drawn non-indexed: this never throws. A table that is already there (an earlier load into this scene) is replaced.
+   * Vertex reuse: make the canonical table for cluster slots [0, `slots`) and the index stream of `numWork` work items when both fit a storage
+   * binding and the largest index stays below the restart value. When they do not, or when the GPU runs out of memory making them (an
+   * out-of-memory scope of its own, inside the load's), there is no table (`reuse` stays null) and the scene is drawn non-indexed: this never throws.
+   * A table that is already there (an earlier load into this scene) is replaced.
    */
-  _planReuse(slots, numWork) {
+  async _planReuse(slots, numWork) {
     this._disposeReuse();
     if (this.shared.canonTable !== true && !isBroken('reuse-table-option-ignored')) return; // planted break: the option to build no table is not read
     const canonBytes = slots * CANON_ROW_BYTES;
@@ -606,13 +608,42 @@ export class Scene {
       checkStorageBuffer(this.device, streamBytes, `the index stream (${numWork} work items)`);
     }
     const limit = storageBufferLimit(this.device);
-    if (canonBytes > limit || streamBytes > limit || numWork > MAX_INDEXED_WORK) return;
-    this.reuse = {
-      canon: this.device.createBuffer({ label: 'canonical slot table', size: Math.max(16, canonBytes), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }),
-      slots,
-      stream: null,
-      writer: null,
-    };
+    if (canonBytes > limit || streamBytes > limit || numWork > this._maxIndexedWork()) {
+      this._reuseOff(canonBytes > limit || streamBytes > limit ? 'its table or stream does not fit a storage buffer' : 'it has too many work items');
+      return;
+    }
+    // Both buffers are made inside a scope of their own: a buffer the GPU had no memory for is invalid, and a stream that is invalid would blank every
+    // later frame (the index pass would make the frame's encoder invalid). The scene then goes without reuse; the load goes on.
+    const dev = this.device;
+    let canon = null;
+    let stream = null;
+    let failed = false;
+    dev.pushErrorScope('out-of-memory');
+    try {
+      canon = dev.createBuffer({ label: 'canonical slot table', size: Math.max(16, canonBytes), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+      if (numWork > 0 && !isBroken('reuse-stream-lazy') && !isBroken('reuse-stream-outside-scope')) stream = this._makeStream(streamBytes); // planted break: the stream waits for the first indexed frame, outside any scope
+    } catch { failed = true; }
+    const error = await dev.popErrorScope();
+    if (numWork > 0 && !stream && isBroken('reuse-stream-outside-scope')) stream = this._makeStream(streamBytes); // planted break: the stream is made after the scope is closed
+    if ((error || failed) && !isBroken('reuse-oom-kept')) { // planted break: the error is looked at and ignored
+      if (canon) canon.destroy();
+      if (stream) stream.destroy();
+      this._reuseOff('the GPU ran out of memory making its table and stream');
+      return;
+    }
+    this.reuse = { canon, slots, stream, writer: null };
+  }
+
+  /** One notice line when a file falls back to non-indexed drawing (planted break: silent). */
+  _reuseOff(reason) {
+    if (this.shared.onReuseOff && !isBroken('reuse-fallback-silent')) this.shared.onReuseOff(`Vertex reuse is off for this file: ${reason}.`);
+  }
+
+  /** The most work items an index stream can hold: the largest index, numWork * 384 - 1, stays below the restart value (planted break: no limit). */
+  _maxIndexedWork() { return isBroken('reuse-restart-guard-off') ? Infinity : MAX_INDEXED_WORK; }
+
+  _makeStream(bytes) {
+    return this.device.createBuffer({ label: 'index stream', size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC });
   }
 
   /**
@@ -624,7 +655,7 @@ export class Scene {
     const r = this.reuse;
     if (r && end > r.slots) {
       const bytes = end * CANON_ROW_BYTES;
-      if (bytes > storageBufferLimit(this.device)) this._disposeReuse(); // no longer fits: the scene is drawn non-indexed from here
+      if (bytes > storageBufferLimit(this.device) && !isBroken('reuse-table-grown-past-limit')) this._disposeReuse(); // no longer fits: the scene is drawn non-indexed from here (planted break: the table is grown anyway)
       else {
         const grown = this.device.createBuffer({ label: 'canonical slot table', size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
         const enc = this.device.createCommandEncoder();
@@ -641,18 +672,18 @@ export class Scene {
 
   /**
    * The canonical table and the index stream, for a Culler's index pass: `{ canon, stream }`, or null when this scene is drawn non-indexed (no table, no
-   * work, or the stream does not fit). The stream is made on the first call (and again, bigger, when the work grew), so a scene that is never drawn
-   * indexed holds none.
+   * work, or the stream is too small or does not fit). The stream is made at load (`_planReuse`) and never made here.
    */
   indexStream() {
     const r = this.reuse;
     const numWork = this.numWork;
-    if (!r || numWork === 0) return null;
+    if (!r || numWork === 0 || !r.stream) return null;
     const bytes = numWork * STREAM_ENTRY_BYTES;
-    if (numWork > MAX_INDEXED_WORK || bytes > storageBufferLimit(this.device)) return null;
-    if (!r.stream || r.stream.size < bytes) {
-      if (r.stream) r.stream.destroy();
-      r.stream = this.device.createBuffer({ label: 'index stream', size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC });
+    if (numWork > this._maxIndexedWork() || bytes > storageBufferLimit(this.device)) return null;
+    if (r.stream.size < bytes) { // a job that grows `info.work` must remake the stream itself inside an out-of-memory scope (and reset `r.writer`); here the frame draws non-indexed
+      if (!isBroken('reuse-stream-remade-midframe')) return null; // planted break: the stream is destroyed and made here, outside any scope, under an encoder that holds it
+      r.stream.destroy();
+      r.stream = this._makeStream(bytes);
       r.writer = null;
     }
     return r;

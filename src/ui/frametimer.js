@@ -63,6 +63,8 @@ export function timerRows(s) {
     ['GPU cull', stage(['cull', 'cull2'])],
     ...(s.occlusion ? [['GPU pyramid', stage(['pyramid0', 'pyramid'], 3)]] : []),
     ['GPU draw', stage(['draw', 'draw2'])],
+    // vertex reuse: the passes that lay out the index stream (cull.js); a row only when one ran, so a page without reuse shows what it did before
+    ...(gpu && !isBroken('frametimer-index-row-missing') && ['index', 'index2'].some((n) => typeof gpu[n] === 'number') ? [['GPU index', stage(['index', 'index2'], 3)]] : []), // planted break: the row is never shown
     ...extra.map((n) => [`GPU ${n}`, `${fmt(gpu[n], 3)} ms`]),
     ...(gpu && ran.length ? [['GPU total', `${fmt(ran.reduce((a, n) => a + gpu[n], 0))} ms`]] : []),
     ['CPU / frame', `${fmt(s.cpuAvgMs)} ms`],

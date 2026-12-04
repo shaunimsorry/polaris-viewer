@@ -30,7 +30,8 @@
 // `{ buffer, args, offset(bucket) }` when a renderer may draw indexed (`setIndexBuffer(buffer, 'uint32')`,
 // `drawIndexedIndirect(args, offset(b))`), else null and it draws as before. The stream is one buffer per scene, shared by every Culler
 // of the scene; each index pass makes its Culler the stream's last writer, and only the last writer's `draws().index` is not null:
-// a Culler's draws are encoded before the next Culler's cull (shadow cascades: cull and draw one map, then the next).
+// a Culler's draws are encoded before the next Culler's cull (shadow cascades: cull and draw one map, then the next). The index kernels are
+// compiled, and the stream and table made, only when the scene is loaded with the table (`sceneOptions.canonTable`, the page option ?reuse=1).
 //
 //   const culler = new Culler(device, shaders, { occlusion: true });
 //   await culler.init(scene, frameLayout);
@@ -99,15 +100,6 @@ export class Culler {
       scan: dev.createBindGroupLayout({ label: 'cull scan', entries: [rw(1), rw(2), rw(4)] }),
       compact: dev.createBindGroupLayout({ label: 'cull compact', entries: [rw(0), rw(2), rw(3)] }),
     };
-    // The index pass: a layout of its own for each of its two kernels (`indexArgs` writes the indirect dispatch's buffer, `expand` reads the
-    // indexed args and never holds that buffer: a buffer used as an indirect dispatch must not be writable storage in the same dispatch).
-    // Four and five storage buffers; the cull layout of the scene is not used.
-    const ro = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } });
-    const uniform = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } });
-    this.ixLayouts = {
-      indexArgs: dev.createBindGroupLayout({ label: 'index args', entries: [ro(10), ro(11), rw(12), rw(13), uniform(14)] }),
-      expand: dev.createBindGroupLayout({ label: 'index expand', entries: [ro(15), ro(16), ro(17), ro(18), rw(19), uniform(14)] }),
-    };
     const code = composeShader(this.shaders.scene, ['types'], { extra: this.shaders.cull });
     const module = dev.createShaderModule({ label: 'cull', code });
     const make = (entry) => dev.createComputePipelineAsync({
@@ -115,14 +107,39 @@ export class Culler {
       layout: dev.createPipelineLayout({ bindGroupLayouts: [scene.cullLayout, frameLayout, this.layouts[entry]] }),
       compute: { module, entryPoint: entry },
     });
-    const makeIndex = (entry) => dev.createComputePipelineAsync({
+    const [flag, scan, compact] = await Promise.all([make('flag'), make('scan'), make('compact')]);
+    this._cullModule = module;
+    this._cullHasTable = scene.shared && scene.shared.canonTable === true;
+    // The index pass (`indexArgs`, `expand`) is compiled on the first `indexed` request (`_indexKernels`), so a Culler that never asks (the probe,
+    // the picker) builds neither. Planted break: they are compiled here for every Culler of a scene that has the table.
+    this.ixLayouts = null;
+    this.pipelines = { flag, scan, compact, indexArgs: null, expand: null };
+    if ((this._cullHasTable && isBroken('reuse-index-kernels-eager')) || isBroken('reuse-pipelines-always')) this._indexKernels();
+    if (this.occ) await this.occ.init(scene, frameLayout);
+  }
+
+  /**
+   * Compile the index pass on the first `indexed` request of this Culler: the layouts and the two kernels (`indexArgs` writes the indirect dispatch's
+   * buffer, `expand` reads the indexed args and never holds that buffer: a buffer used as an indirect dispatch must not be writable storage in the same
+   * dispatch; four and five storage buffers, the cull layout of the scene is not used). Made once; compiled in the frame that first asks.
+   */
+  _indexKernels() {
+    if (this.pipelines.indexArgs) return;
+    const dev = this.device;
+    const rw = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } });
+    const ro = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } });
+    const uniform = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } });
+    this.ixLayouts = {
+      indexArgs: dev.createBindGroupLayout({ label: 'index args', entries: [ro(10), ro(11), rw(12), rw(13), uniform(14)] }),
+      expand: dev.createBindGroupLayout({ label: 'index expand', entries: [ro(15), ro(16), ro(17), ro(18), rw(19), uniform(14)] }),
+    };
+    const make = (entry) => dev.createComputePipeline({
       label: `cull ${entry}`,
       layout: dev.createPipelineLayout({ bindGroupLayouts: [this.ixLayouts[entry]] }),
-      compute: { module, entryPoint: entry },
+      compute: { module: this._cullModule, entryPoint: entry },
     });
-    const [flag, scan, compact, indexArgs, expand] = await Promise.all([make('flag'), make('scan'), make('compact'), makeIndex('indexArgs'), makeIndex('expand')]);
-    this.pipelines = { flag, scan, compact, indexArgs, expand };
-    if (this.occ) await this.occ.init(scene, frameLayout);
+    this.pipelines.indexArgs = make('indexArgs');
+    this.pipelines.expand = make('expand');
   }
 
   /** The options for the frames that follow (replaces the ones before; none: `{}`). Read by `nextFlags`, so they act in the frame whose uniform is packed next. */
@@ -238,7 +255,7 @@ export class Culler {
    */
   encode(enc, ctx) {
     enc.clearBuffer(this.buf.stats);
-    this._ixReady = [false, false];
+    this._resetIndexReady();
     if (this.numWork === 0) { enc.clearBuffer(this.buf.args); this._clearIndexArgs(enc, 0, 2); return; } // no work: both phases' records go
     this._phase(enc, ctx, this.pipelines.flag, this.groups, 'cull');
     if (!isBroken('reuse-one-phase-missing')) this._indexPass(enc, ctx, 0, this.buf.args, this.buf.lists, 'index'); // planted break: the one-phase path has no index pass
@@ -247,7 +264,7 @@ export class Culler {
   /** Phase 1 (occlusion): the work items that were visible in the last frame. Record before the first draw. */
   encodeFirst(enc, ctx) {
     enc.clearBuffer(this.buf.stats);
-    this._ixReady = [false, false];
+    this._resetIndexReady();
     this.occ.beginFrame(enc, this.buf, this.listCap);
     this._phase(enc, ctx, this.occ.pipelines.first, { ...this.groups, flag: this._occGroupFor() }, 'cull');
     this._indexPass(enc, ctx, 0, this.buf.args, this.buf.lists, 'index');
@@ -266,6 +283,11 @@ export class Culler {
     this._indexPass(enc, ctx, 1, this.buf.args2, this.buf.lists2, 'index2');
   }
 
+  /** A new frame: no phase has an index pass yet (a frame that does not make one, because the option is off, must not offer last frame's). */
+  _resetIndexReady() {
+    if (!isBroken('reuse-ready-not-reset')) this._ixReady = [false, false]; // planted break: the flags of the last frame stay
+  }
+
   /** Clear the indexed arguments of the phases [from, to) (0 is phase 1): every path that clears `args` clears these too, or last frame's records would draw over this frame's stream. */
   _clearIndexArgs(enc, from, to) {
     if (!this.ixBuf || isBroken('reuse-args-stale')) return; // planted break: they keep what the last indexed frame wrote
@@ -278,8 +300,9 @@ export class Culler {
    * @param {GPUBuffer} args the phase's cull arguments, `lists` its lists
    */
   _indexPass(enc, { scene, timing = null }, phase, args, lists, name) {
-    const r = this.options.indexed ? scene.indexStream() : null;
+    const r = this.options.indexed && this._cullHasTable ? scene.indexStream() : null;
     if (!r) return;
+    this._indexKernels();
     const dev = this.device;
     const L = this.ixLayouts;
     if (!this.ixBuf) {
@@ -320,6 +343,9 @@ export class Culler {
     pass.setBindGroup(0, g.expand);
     pass.dispatchWorkgroupsIndirect(ix.dispatch, 0);
     pass.end();
+    // The stamp is the scene's, not a phase's: another Culler that wrote the stream since this one's first index pass has overwritten the start of the
+    // range of phase 1 (a made Culler between the view's two cull phases), so phase 1's indices are no longer this Culler's, whatever is stamped now.
+    if (phase === 1 && r.writer !== this && !isBroken('reuse-phase1-stamp-ignored')) this._ixReady[0] = false; // planted break: phase 1 stays offered
     r.writer = this;
     this._ixScene = scene;
     this._ixReady[phase] = true;

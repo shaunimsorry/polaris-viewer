@@ -28,6 +28,8 @@ Then: drag to orbit, wheel to zoom, **2** to walk, **3** to drive; the **Help** 
 
 Options for `start-polaris.cmd` (or `tools/helper.py serve`): `--browser chrome|edge|default`, `--port 9000`, `--no-open`. Opening `index.html` straight from a folder does not work, because browsers do not let a page loaded from a file load its own modules; the page says so.
 
+Page option `?reuse=1` (added to the address of the viewer): Flat, Solid and Debug draw each shared vertex of a cluster once, from an index stream, with the same picture byte for byte. It costs GPU memory (a table and a stream per file) and a little time at load, and is off by default while its gain is measured.
+
 ## Controls at a glance
 
 | | |

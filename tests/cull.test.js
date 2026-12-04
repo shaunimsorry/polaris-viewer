@@ -18,6 +18,9 @@
 import { makeFrame, openBytes, readPixels, readBuffer, diffPictures } from './lib/engine.js';
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData } from './lib/synth.js';
+import { createSelection } from '../src/core/selection.js';
+import { createOutline } from '../src/core/outline.js';
+import { createPicker } from '../src/core/pick.js';
 
 const deg = Math.PI / 180;
 
@@ -210,7 +213,9 @@ const cases = [
 /**
  * Compute stages keep to 8 storage buffers (the default limit): every compute pipeline layout the core makes is counted, from the descriptors of its bind group
  * layouts. The cull's flag pass and the occlusion and outline passes that share the scene's cull layout have exactly 8, which is why the canonical table and the
- * index stream are not in that layout: the index pass and the table kernel have layouts of their own.
+ * index stream are not in that layout: the index pass and the table kernel have layouts of their own. The scene is loaded with the table on, the ground probe
+ * and the picker are made, and a selection makes the outline (its keep pass is one of the passes with 8): a storage binding added to a layout that one of
+ * them uses (a new table of the next job, say) must go outside `cullLayout`, or this test fails here and not on a device that allows 8.
  */
 const layoutBudget = {
   name: 'cull: every compute pipeline of the core binds at most 8 storage buffers per stage, the table kernel and the index pass included',
@@ -230,15 +235,21 @@ const layoutBudget = {
     };
     let env = null;
     try {
-      env = await makeFrame(ctx, { occlusion: true });
+      env = await makeFrame(ctx, { occlusion: true, sceneOptions: { canonTable: true } });
       await openBytes(env.frame, planeOfBoxes(8, 4, true));
+      await env.frame.ensureProbe();
+      await (await createPicker(env.frame)).dispose();
+      const outline = createOutline(env.frame, createSelection(env.frame));
+      await outline.ready;
+      outline.dispose();
+      env.frame.culler._indexKernels(); // the index pass is compiled on the first indexed request; its layouts are counted here
     } finally {
       delete dev.createBindGroupLayout;
       delete dev.createPipelineLayout;
       if (env) env.done();
     }
     const names = pipelines.map((p) => p.labels).join(' | ');
-    for (const needle of ['index expand', 'index args', 'canonical 1', 'cull flag (occlusion)', 'cull compact', 'bounds 0']) ctx.assert(names.includes(needle), `the layouts counted include "${needle}" (${names})`);
+    for (const needle of ['index expand', 'index args', 'canonical 1', 'cull flag (occlusion)', 'cull compact', 'bounds 0', 'outline keep']) ctx.assert(names.includes(needle), `the layouts counted include "${needle}" (${names})`);
     for (const p of pipelines) ctx.assert(p.storage <= 8, `a compute pipeline of ${p.labels} binds ${p.storage} storage buffers (at most 8)`);
   },
 };

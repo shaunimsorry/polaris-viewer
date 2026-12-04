@@ -16,6 +16,11 @@
 // `shade`, `pool`, `pull`, `bindings` and `vertex` of src/core/wgsl/scene.wgsl, then this
 // file. One drawIndirect per raster bucket draws the cull's list for that bucket: instance i
 // is the work item lists[bucket.x + i], and each instance has 3 * CLUSTER_TRIS vertices.
+// An indexed draw (vertex reuse, `INDEXED`, a pipeline constant: the renderer compiles a second set of pipelines for it) is one instance whose
+// vertex index is the culler's index stream entry: the work item is vi / DRAW_SLOTS and the slot (the cluster's canonical slot) vi % DRAW_SLOTS.
+// An output depends on the work item and the vertex only, never on the slot: a vertex is shared by several triangles.
+
+override INDEXED: bool = false;
 
 @group(2) @binding(0) var<storage, read> lists: array<u32>;
 @group(2) @binding(1) var<uniform> bucket: vec4u; // x: first entry of this bucket's list
@@ -28,7 +33,10 @@ struct VOut {
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-  let cv = clusterVertex(lists[bucket.x + ii], vi);
+  var wi = 0u;
+  var slot = vi;
+  if (INDEXED) { wi = vi / DRAW_SLOTS; slot = vi % DRAW_SLOTS; } else { wi = lists[bucket.x + ii]; }
+  let cv = clusterVertex(wi, slot);
   var o: VOut;
   if (!cv.ok) {
     o.pos = vec4f(2.0, 2.0, 2.0, 1.0); // outside the clip volume: the triangle is dropped

@@ -21,6 +21,7 @@
 // Nothing in here judges: the test compares, the recorder stores.
 
 import { makeFrame, openBytes, readPixels } from '../lib/engine.js';
+import { createFlatRenderer } from '../../src/render/flat/index.js';
 import { section } from '../../src/core/shadertext.js';
 import { loadShaders } from '../../src/platform/shaders.js';
 import { SCENE_NAMES, makeScene } from './scenes.js';
@@ -68,14 +69,18 @@ export const pictureFile = (id) => `${id}.rgba.gz`;
 // ------------------------------------------------------------------- drawing
 
 /**
- * Draw every picture on `device`. `sceneBytes`: { name: Uint8Array } (the committed files).
+ * Draw every picture on `device`. `sceneBytes`: { name: Uint8Array } (the committed files). `reuse`: with vertex reuse on (the scene builds its
+ * table, Flat draws indexed): the pictures must be the same bytes.
  * @returns {Promise<Map<string, Uint8Array>>} picture id -> WIDTH * HEIGHT * 4 bytes of rgba
  */
-export async function drawPictures(device, sceneBytes) {
+export async function drawPictures(device, sceneBytes, { reuse = false } = {}) {
   const out = new Map();
   for (const scene of SCENE_NAMES) {
     for (const occlusion of [true, false]) {
-      const env = await makeFrame(null, { width: WIDTH, height: HEIGHT, msaa: MSAA, occlusion, device });
+      const env = await makeFrame(null, {
+        width: WIDTH, height: HEIGHT, msaa: MSAA, occlusion, device,
+        ...(reuse ? { sceneOptions: { canonTable: true }, renderers: { flat: () => createFlatRenderer({ reuse: true }) } } : {}),
+      });
       try {
         await openBytes(env.frame, sceneBytes[scene]);
         for (const view of Object.keys(VIEWS[scene])) {
@@ -220,7 +225,7 @@ export async function recordMain() {
       const device = await adapter.requestDevice();
       const info = await adapterInfo(adapter);
       const sceneBytes = await loadSceneBytes();
-      const pictures = await drawPictures(device, sceneBytes);
+      const pictures = await drawPictures(device, sceneBytes, { reuse: params.get('reuse') === '1' });
       const hashes = {};
       for (const [id, pixels] of pictures) {
         hashes[id] = await sha256(pixels);

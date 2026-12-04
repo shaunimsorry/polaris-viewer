@@ -24,6 +24,11 @@
 // made twice, the lines of solid.wgsl that end in `// @wire` kept in one and stripped from the other, both sets of pipelines are
 // compiled in `init`, and the toggle picks the set. Switching costs nothing.
 //
+// Vertex reuse (`createSolidRenderer({ reuse: true })`, the page option ?reuse=1): as in Flat (src/render/flat/index.js), the view's Culler makes the index
+// stream and, when `f.draws.index` is not null, the buckets are drawn indexed through a set of pipelines whose constant INDEXED is true, on the module without
+// the overlay's lines. The overlay's pipelines stay non-indexed (their `wireBary(vi)` is the corner of the triangle, which a shared vertex does not have), so
+// while the overlay is on the Culler is not asked for a stream at all and the draw is today's, in cost and in corners.
+//
 // Per-scene state: none. The scene's tables reach the draw through `f.sceneGroup`, the lists through `f.draws`; the bind groups of the
 // lists are made again whenever the cull replaced its buffers (a new scene gets a new Culler), so nothing here is rebuilt on 'reset'
 // or 'swap' and the renderer does not subscribe to them.
@@ -52,9 +57,13 @@ function patch(text, from, to) {
   return text.replace(from, to);
 }
 
-export function createSolidRenderer() {
+/** @param {{ reuse?: boolean }} [opts] reuse: draw indexed through the Culler's index stream where it offers one, while the overlay is off (compiles the indexed pipelines too) */
+export function createSolidRenderer({ reuse = false } = {}) {
   let ctx = null;
   let pipelines = []; // [overlay on][bucket]
+  let indexedPipelines = []; // [bucket]: the overlay-off pipelines with INDEXED, only with the option `reuse`
+  let wasIndexed = false; // planted break: the choice of pipeline is remembered
+  let firstIndex = null; // planted break: the first pass's indexed draw, used again in the second
   let listLayout = null;
   let bucketBuffers = []; // [phase][bucket]: the first entry of the bucket's list, as a uniform
   let groups = [null, null]; // [phase][bucket]: bind groups of the lists
@@ -80,23 +89,26 @@ export function createSolidRenderer() {
     if (isBroken('solid-missing-normal-not-flat')) own = patch(own, 'if (len > 0.0) { n = n / len; } else { n = vec3f(0.0, 1.0, 0.0); }', 'n = vec3f(0.0, 1.0, 0.0);'); // planted break: without a normal the surface faces up, not Flat's derivative normal
     if (isBroken('solid-backface-normal')) own = patch(own, 'if (!front) { n = -n; }', ''); // planted break: the back of a double-sided face keeps the front's normal
     if (isBroken('solid-flip-by-view')) own = patch(own, 'if (!front) { n = -n; }', 'if (dot(n, i.rel) > 0.0) { n = -n; }'); // planted break: the stored normal is turned by Flat's rule (towards the viewer, whichever way the face is wound) and not by the side of the face that is seen
+    if (isBroken('indexed-slot-decode-wrong')) own = patch(own, 'slot = vi % DRAW_SLOTS;', 'slot = vi % CLUSTER_TRIS;'); // planted break: the slot is taken modulo the triangles of a cluster, not its three vertices each
     if (isBroken('solid-mirror-facing')) own = patch(own, 'if (DOUBLE && (nd.flags & NODE_MIRRORED) != 0u) { o.wn = -o.wn; }', ''); // planted break: a mirrored double-sided node is turned the wrong way
     const layout = dev.createPipelineLayout({ bindGroupLayouts: [c.sceneLayout, c.frameLayout, listLayout] });
-    const make = (withWire) => {
+    const make = (withWire, indexed = false) => {
       const text = own.split('\n').filter((line) => withWire || !WIRE_MARK.test(line)).join('\n'); // lines are CRLF or LF: `\s*$` takes the \r
       const code = composeShader(c.shaders.scene, SECTIONS, { pages: c.pages, extra: `${c.shaders.edges}\n${text}` });
       const module = dev.createShaderModule({ label: withWire ? 'solid with wire overlay' : 'solid', code });
       return Promise.all([0, 1, 2].map((bucket) => dev.createRenderPipelineAsync({
-        label: `solid${withWire ? ' wire' : ''} bucket ${bucket}`,
+        label: `solid${withWire ? ' wire' : ''}${indexed ? ' indexed' : ''} bucket ${bucket}`,
         layout,
-        vertex: { module, entryPoint: 'vs', constants: { DOUBLE: bucket === 2 ? 1 : 0 } },
+        vertex: { module, entryPoint: 'vs', constants: { DOUBLE: bucket === 2 ? 1 : 0, INDEXED: indexed ? 1 : 0 } },
         fragment: { module, entryPoint: 'fs', targets: [{ format: c.colorFormat }] },
         primitive: { topology: 'triangle-list', cullMode: bucket === 2 ? 'none' : 'back', frontFace: bucket === 1 ? 'cw' : 'ccw' },
         depthStencil: { format: c.depth.format, depthWriteEnabled: true, depthCompare: c.depth.compare },
         multisample: { count: c.msaa },
       })));
     };
-    pipelines = await Promise.all([make(false), make(true)]); // [overlay off, overlay on][bucket]
+    const made = await Promise.all([make(false), make(true), reuse ? make(false, true) : []]);
+    pipelines = [made[0], made[1]]; // [overlay off, overlay on][bucket]
+    indexedPipelines = made[2];
     bucketBuffers = [0, 1].map((phase) => [0, 1, 2].map((b) => dev.createBuffer({ label: `solid bucket ${b} of phase ${phase + 1}`, size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })));
     params = dev.createBuffer({ label: 'solid params', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   }
@@ -148,13 +160,21 @@ export function createSolidRenderer() {
     });
     if (f.culler.numWork > 0) {
       const lists = listGroups(second ? 1 : 0, f.draws);
+      // indexed where the Culler made this phase's stream and the overlay is off; decided at every pass, from what it offers now
+      if (first) firstIndex = f.draws.index;
+      const offered = second && isBroken('indexed-phase1-lists') ? firstIndex : f.draws.index; // planted break: the second pass draws the first's indexed arguments
+      const ix = reuse && (!wire || isBroken('solid-overlay-indexed')) ? offered : null; // planted break: the overlay's draw is indexed too (its pipelines are not)
+      const indexedNow = ix !== null;
+      if (indexedNow) wasIndexed = true;
+      const set = wire ? pipelines[1] : (isBroken('indexed-flag-stale') ? wasIndexed : indexedNow) ? indexedPipelines : pipelines[0]; // planted break: once drawn indexed, always the indexed pipelines
       pass.setBindGroup(0, f.sceneGroup);
       pass.setBindGroup(1, f.frameGroup);
+      if (ix) pass.setIndexBuffer(ix.buffer, 'uint32');
       for (let b = 0; b < 3; b++) {
         if (b === 2 && isBroken('solid-skips-bucket')) continue; // planted break: the double-sided bucket is not drawn
-        pass.setPipeline(pipelines[wire ? 1 : 0][b]);
+        pass.setPipeline(set[b]);
         pass.setBindGroup(2, lists[b]);
-        pass.drawIndirect(f.draws.args, b * 16);
+        if (ix) pass.drawIndexedIndirect(ix.args, ix.offset(b)); else pass.drawIndirect(f.draws.args, b * 16);
       }
     }
     pass.end();
@@ -168,6 +188,7 @@ export function createSolidRenderer() {
     setToggles,
     keepDepth: () => false,
     sceneChanged() {},
+    ...(reuse ? { cullOptions: () => ({ indexed: !wire || isBroken('solid-overlay-indexed') }) } : {}), // while the overlay is on the draw is non-indexed: the Culler makes no stream
     prepare,
     render,
     finish() {},
