@@ -36,10 +36,35 @@ function rng(seed) {
   return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
 }
 
+/** The smallest gap kept between two solids of a scene that must have no depth ties (no interpenetration, no touching faces). */
+const GAP = 0.05;
+
+/** A set of axis-aligned solids `{ c: centre, h: half extents }` that a scene keeps clear of one another by GAP. */
+function solidSet() {
+  const list = [];
+  return {
+    list,
+    add(c, h) { list.push({ c, h }); },
+    clear(c, h) { return list.every((o) => [0, 1, 2].some((a) => Math.abs(c[a] - o.c[a]) >= h[a] + o.h[a] + GAP)); },
+  };
+}
+
+/**
+ * Place a cube in `set`: `draw(shrink)` draws a candidate `{ c: centre, s: side }` (shrink is 1, and 0.8 times less every 40 failures, so that
+ * the loop ends in a crowded region); the first one clear of every solid in the set is added to it and returned.
+ */
+function placeCube(set, draw) {
+  for (let attempt = 0; ; attempt++) {
+    const { c, s } = draw(0.8 ** Math.floor(attempt / 40));
+    const h = [s / 2, s / 2, s / 2];
+    if (set.clear(c, h)) { set.add(c, h); return { c, s }; }
+  }
+}
+
 /**
  * A wall (40 m wide, 16 m high, facing +z) with many boxes behind it, some of them poking out past
- * its edges, a dozen boxes in front of it, and nothing coplanar: no two surfaces tie in depth, so the
- * order of drawing cannot change a pixel. The camera looks at it along -z from some distance.
+ * its edges, a dozen boxes in front of it, and nothing coplanar or interpenetrating (every box is GAP clear of every other and of the
+ * wall): no two surfaces tie in depth, so the order of drawing cannot change a pixel. The camera looks at it along -z from some distance.
  */
 function wallScene(seed = 1, behind = 160) {
   const w = new GlbWriter();
@@ -52,13 +77,15 @@ function wallScene(seed = 1, behind = 160) {
   }, { material: material(w, [0.6, 0.6, 0.65]) });
   const r = rng(seed);
   const nodes = [w.node({ mesh: wall })];
+  const solid = solidSet();
+  solid.add([0, 8, 0], [20, 8, 0]);
+  for (const side of [-1, 1]) for (let q = 0; q < 6; q++) solid.add([side * (19.2 + q * 0.7), 1 + q * 2.4, -4 - q * 0.9], [0.8, 0.8, 0.8]); // the boxes behind the side edges, placed below
   for (let k = 0; k < behind; k++) { // a grid wider and taller than the wall, jittered in depth
-    const s = 1 + r() * 2;
-    nodes.push(w.node({
-      mesh: boxes[k % 4],
-      translation: [-38 + (k % 20) * 4 + (r() - 0.5) * 2, 0.5 + Math.floor(k / 20) * 2.4 + r() * 0.5, -3 - r() * 22],
-      scale: [s, s, s],
-    }));
+    const { c, s } = placeCube(solid, (shrink) => {
+      const side = (1 + r() * 2) * shrink;
+      return { s: side, c: [-38 + (k % 20) * 4 + (r() - 0.5) * 2, 0.5 + Math.floor(k / 20) * 2.4 + r() * 0.5, -3 - r() * 22] };
+    });
+    nodes.push(w.node({ mesh: boxes[k % 4], translation: c, scale: [s, s, s] }));
   }
   for (const side of [-1, 1]) { // behind the side edges: partly hidden, partly not
     for (let q = 0; q < 6; q++) {
@@ -66,7 +93,8 @@ function wallScene(seed = 1, behind = 160) {
     }
   }
   for (let k = 0; k < 12; k++) { // in front of the wall
-    nodes.push(w.node({ mesh: boxes[k % 4], translation: [-20 + r() * 40, 0.8 + r() * 7, 8 + r() * 8], scale: [1.4, 1.4, 1.4] }));
+    const { c, s } = placeCube(solid, (shrink) => ({ s: 1.4 * shrink, c: [-20 + r() * 40, 0.8 + r() * 7, 8 + r() * 8] }));
+    nodes.push(w.node({ mesh: boxes[k % 4], translation: c, scale: [s, s, s] }));
   }
   w.scene(nodes);
   return w.build();
@@ -79,6 +107,21 @@ const WALL_VIEWS = {
   close: { target: [10, 6, 0], distance: 16, azimuth: 8 * deg, elevation: 3 * deg },
   far: { target: [0, 6, -10], distance: 90, azimuth: 0, elevation: 10 * deg },
 };
+
+/**
+ * Compare a frame with the picture without occlusion. A frame drawn with the history of another view (`first`: the first frame of a view)
+ * may differ in up to 12 pixels by 1 level and no more: on the built-in AMD the picture changes by 1 level in a few pixels when only the
+ * draw order changes, even with occlusion off (team/reports/25a-wire-fix/diag-order-control.txt), and such a frame draws in another order.
+ * Every other frame is exact.
+ */
+function checkFrame(ctx, mine, expected, first, what) {
+  const d = diffPictures(mine, expected, 0);
+  if (!first) {
+    ctx.eq(d.pixels, 0, `${what}: ${d.pixels} pixels differ from the picture without occlusion (largest difference ${d.max})`);
+    return;
+  }
+  ctx.assert(d.max <= 1 && d.pixels <= 12, `${what}: ${d.pixels} pixels differ from the picture without occlusion (largest difference ${d.max}); at most 12 pixels by 1 level are allowed in this frame`);
+}
 
 /** Draw `view` and return the picture. */
 async function draw(env, view) {
@@ -199,8 +242,7 @@ export const tests = [
             ctx.assert(coverage(expected, 157, 93) > 300, `msaa ${msaa}, ${name}: the picture is empty`);
             for (let i = 1; i <= 3; i++) { // frame 1 has the history of the view before; frame 3 has its own
               const mine = await draw(p.on, view);
-              const d = diffPictures(mine, expected, 0);
-              ctx.eq(d.pixels, 0, `msaa ${msaa}, ${name}, frame ${i}: ${d.pixels} pixels differ from the picture without occlusion (largest difference ${d.max})`);
+              checkFrame(ctx, mine, expected, i === 1, `msaa ${msaa}, ${name}, frame ${i}`);
             }
             const r = await p.on.frame.culler.readBack();
             culled += r.inFrustum - r.visible;
@@ -230,8 +272,7 @@ export const tests = [
           };
           const expected = await draw(p.off, view);
           const mine = await draw(p.on, view);
-          const d = diffPictures(mine, expected, 0);
-          ctx.eq(d.pixels, 0, `frame ${i}: ${d.pixels} pixels differ from the picture without occlusion (largest difference ${d.max}, ${coverage(mine, 160, 120)} drawn)`);
+          checkFrame(ctx, mine, expected, true, `frame ${i} (${coverage(mine, 160, 120)} drawn)`); // every frame of the path is the first of its view
           const r = await p.on.frame.culler.readBack();
           if (i > 0 && r.phases[1].drawn > 0) secondDrew++;
           hidden += r.inFrustum - r.visible;
@@ -585,7 +626,7 @@ const ROOM_LOOKS = {
 /**
  * A wall 4 m ahead of the eye made of boards with narrow gaps between them, and a crowd of boxes of
  * every size behind it: a box is seen only through the gaps, and the pyramid texels over a gap are
- * far while the ones next to it are near.
+ * far while the ones next to it are near. Every box is GAP clear of the floor, the boards and the other boxes (no depth ties).
  */
 function slitScene() {
   const w = new GlbWriter();
@@ -595,15 +636,21 @@ function slitScene() {
   const colours = [[0.9, 0.2, 0.2], [0.2, 0.8, 0.3], [0.25, 0.35, 0.9], [0.9, 0.8, 0.2]].map(box);
   const r = rng(11);
   const nodes = [w.node({ mesh: floor, translation: [0, -0.1, 0], scale: [60, 0.2, 60] })];
+  const solid = solidSet();
+  solid.add([0, -0.1, 0], [30, 0.1, 30]);
   let x = -9;
   while (x < 9) { // boards and gaps along the wall
     const width = 0.5 + r() * 1.1;
     nodes.push(w.node({ mesh: board, translation: [x + width / 2, 1.6, -4], scale: [width, 3.2, 0.2] }));
+    solid.add([x + width / 2, 1.6, -4], [width / 2, 1.6, 0.1]);
     x += width + 0.1 + r() * 0.3;
   }
   for (let k = 0; k < 260; k++) {
-    const s = 0.3 + r() * 1.3;
-    nodes.push(w.node({ mesh: colours[k % 4], translation: [-9 + r() * 18, 0.2 + r() * 2.8, -4.6 - r() * 8], scale: [s, s, s] }));
+    const { c, s } = placeCube(solid, (shrink) => {
+      const side = (0.3 + r() * 1.3) * shrink;
+      return { s: side, c: [-9 + r() * 18, 0.2 + r() * 2.8, -4.6 - r() * 12] };
+    });
+    nodes.push(w.node({ mesh: colours[k % 4], translation: c, scale: [s, s, s] }));
   }
   w.scene(nodes);
   return w.build();
