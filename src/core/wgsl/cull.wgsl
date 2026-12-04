@@ -20,6 +20,8 @@
 //   scan     one workgroup: exclusive scan of the per-workgroup counts, indirect draw arguments
 //   compact  per work item: write its index to lists[bucket][base[workgroup] + rank in workgroup]
 // Buckets: 0 = cull back faces (ccw front), 1 = mirrored node (cw front), 2 = double sided (no culling).
+// With occlusion (occlusion.wgsl, appended to this file) `flag` is replaced by `flagFirst` and
+// `flagSecond`; `scan` and `compact` are the same for every phase.
 // A shader module is the `types` section of scene.wgsl followed by this file.
 
 @group(0) @binding(0) var<storage, read> work: array<vec2u>;
@@ -33,14 +35,19 @@
 @group(2) @binding(2) var<storage, read_write> bases: array<u32>;    // 4 per workgroup, exclusive scan of counts
 @group(2) @binding(3) var<storage, read_write> lists: array<u32>;    // 3 lists of frame.info.z entries
 @group(2) @binding(4) var<storage, read_write> args: array<u32>;     // 3 x drawIndirect (vertexCount, instanceCount, 0, 0)
-@group(2) @binding(5) var<storage, read_write> stats: array<atomic<u32>>; // 0: in frustum, 1: drawn
+@group(2) @binding(5) var<storage, read_write> stats: array<atomic<u32>>; // 0: in frustum, 1: drawn (phase 1), 2: drawn in phase 2, 3: visible after occlusion
 
 const WG: u32 = 64u;
 
-// frame.info.w packs the planted-break bits and the dispatch width: bit 0 = reversed compaction order (planted break), bit 1 = the
-// workgroup guard of `flag` is off (planted break), bit 2 = the scan treats every chunk as one
-// workgroup (planted break), and the dispatch width (workgroups per row of the 2D dispatch) from bit 3 up.
-fn dispatchWidth() -> u32 { return frame.info.w >> 3u; }
+// frame.info.w packs the planted-break bits and the dispatch width:
+//   bit 0   reversed compaction order within a workgroup
+//   bit 1   the workgroup guard of `flag` is off
+//   bit 2   the scan treats every chunk as one workgroup
+//   bits 3 to 18   the dispatch width (workgroups per row of the 2D dispatch)
+//   bit 24  occlusion: the history is not updated (occlusion.wgsl)
+//   bit 25  occlusion: phase 1 ignores the hidden flags (occlusion.wgsl)
+//   bit 26  every work item goes to bucket 0
+fn dispatchWidth() -> u32 { return (frame.info.w >> 3u) & 0xffffu; }
 fn workgroupIndex(wg: vec3u) -> u32 { return wg.x + wg.y * dispatchWidth(); }
 
 /** True when the box (local space) of the node is not entirely outside one frustum plane. */
@@ -57,42 +64,69 @@ fn boxInFrustum(mn: vec3f, mx: vec3f, nd: Node) -> bool {
   return outside == 0u;
 }
 
+struct Probe {
+  inFrustum: bool,
+  bucket: u32,   // 0: not drawn (outside the frustum, or hidden); otherwise 1 + the raster bucket
+}
+
+/** Frustum test and, when `checkHidden`, the hidden flags; the raster bucket of a work item that passes. */
+fn probe(w: u32, checkHidden: bool) -> Probe {
+  var p: Probe;
+  p.inFrustum = false;
+  p.bucket = 0u;
+  let wi = work[w];
+  let c = clusters[wi.x];
+  let item = items[wi.y];
+  let nd = nodes[item.node];
+  if (c.tri > 0u && boxInFrustum(c.mn, c.mx, nd)) {
+    p.inFrustum = true;
+    if (!checkHidden || ((nd.flags & NODE_VISIBLE) != 0u && (item.flags & ITEM_VISIBLE) != 0u)) {
+      var b = 0u;
+      if ((materials[item.material].flags & MAT_DOUBLE_SIDED) != 0u) { b = 2u; }
+      else if ((nd.flags & NODE_MIRRORED) != 0u) { b = 1u; }
+      if ((frame.info.w & (1u << 26u)) != 0u) { b = 0u; } // planted break: no raster buckets
+      p.bucket = b + 1u;
+    }
+  }
+  return p;
+}
+
 var<workgroup> wgCount: array<atomic<u32>, 4>;
-var<workgroup> wgStat: array<atomic<u32>, 2>;
+var<workgroup> wgStat: array<atomic<u32>, 4>;
+
+/** First thing in a flag pass: clear the workgroup's counters. */
+fn flagBegin(li: u32) {
+  if (li < 4u) { atomicStore(&wgCount[li], 0u); atomicStore(&wgStat[li], 0u); }
+  workgroupBarrier();
+}
+
+/** Last thing in a flag pass: the workgroup's counts to `counts`, its statistics to `stats`. */
+fn flagEnd(wgl: u32, li: u32) {
+  workgroupBarrier();
+  // The 2D dispatch can start workgroups past the last real one: they own no counts.
+  if (li == 0u && (wgl < frame.info.y || (frame.info.w & 2u) != 0u)) {
+    for (var b = 0u; b < 3u; b++) { counts[wgl * 4u + b] = atomicLoad(&wgCount[b]); }
+    for (var i = 0u; i < 4u; i++) { atomicAdd(&stats[i], atomicLoad(&wgStat[i])); }
+  }
+}
 
 @compute @workgroup_size(64)
 fn flag(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
   let wgl = workgroupIndex(wg);
   let w = wgl * WG + li;
-  if (li < 4u) { atomicStore(&wgCount[li], 0u); }
-  if (li < 2u) { atomicStore(&wgStat[li], 0u); }
-  workgroupBarrier();
+  flagBegin(li);
   if (w < frame.info.x) {
-    let wi = work[w];
-    let c = clusters[wi.x];
-    let item = items[wi.y];
-    let nd = nodes[item.node];
+    let p = probe(w, true);
     var f = 0u;
-    if (c.tri > 0u && boxInFrustum(c.mn, c.mx, nd)) {
-      atomicAdd(&wgStat[0], 1u);
-      if ((nd.flags & NODE_VISIBLE) != 0u && (item.flags & ITEM_VISIBLE) != 0u) {
-        var b = 0u;
-        if ((materials[item.material].flags & MAT_DOUBLE_SIDED) != 0u) { b = 2u; }
-        else if ((nd.flags & NODE_MIRRORED) != 0u) { b = 1u; }
-        f = b + 1u;
-        atomicAdd(&wgCount[b], 1u);
-        atomicAdd(&wgStat[1], 1u);
-      }
+    if (p.inFrustum) { atomicAdd(&wgStat[0], 1u); }
+    if (p.bucket != 0u) {
+      f = p.bucket;
+      atomicAdd(&wgCount[f - 1u], 1u);
+      atomicAdd(&wgStat[1], 1u);
     }
     flags[w] = f;
   }
-  workgroupBarrier();
-  // The 2D dispatch can start workgroups past the last real one: they own no counts.
-  if (li == 0u && (wgl < frame.info.y || (frame.info.w & 2u) != 0u)) {
-    for (var b = 0u; b < 3u; b++) { counts[wgl * 4u + b] = atomicLoad(&wgCount[b]); }
-    atomicAdd(&stats[0], atomicLoad(&wgStat[0]));
-    atomicAdd(&stats[1], atomicLoad(&wgStat[1]));
-  }
+  flagEnd(wgl, li);
 }
 
 var<workgroup> chunkSum: array<vec4u, 256>;

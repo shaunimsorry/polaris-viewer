@@ -56,7 +56,14 @@ const WANTED_LIMITS = [
   'maxStorageBuffersInVertexStage', 'maxTextureDimension2D', 'maxComputeWorkgroupsPerDimension',
 ];
 
-const TEXEL_BYTES = { rgba8unorm: 4, bgra8unorm: 4, rgba8unorm_srgb: 4, 'rgba8unorm-srgb': 4, depth32float: 4, r32uint: 4, rgba16float: 8, rgba32float: 16 };
+const TEXEL_BYTES = { rgba8unorm: 4, bgra8unorm: 4, rgba8unorm_srgb: 4, 'rgba8unorm-srgb': 4, depth32float: 4, r32uint: 4, r32float: 4, rgba16float: 8, rgba32float: 16 };
+
+/** Texels in all the mip levels of a texture of `w` x `h` (each level half the one before, at least 1 x 1). */
+function mipTexels(w, h, levels) {
+  let n = 0;
+  for (let k = 0; k < levels; k++) n += Math.max(1, w >> k) * Math.max(1, h >> k);
+  return n;
+}
 
 /** Count the bytes of buffers and textures made through `device` (and subtract them when destroyed). */
 export function trackDevice(device) {
@@ -79,7 +86,7 @@ export function trackDevice(device) {
   wrap('buffers', 'createBuffer', (d) => d.size);
   wrap('textures', 'createTexture', (d) => {
     const size = Array.isArray(d.size) ? d.size : [d.size.width, d.size.height ?? 1, d.size.depthOrArrayLayers ?? 1];
-    return (size[0] || 1) * (size[1] || 1) * (size[2] || 1) * (d.sampleCount || 1) * (TEXEL_BYTES[d.format] || 4);
+    return mipTexels(size[0] || 1, size[1] || 1, d.mipLevelCount || 1) * (size[2] || 1) * (d.sampleCount || 1) * (TEXEL_BYTES[d.format] || 4);
   });
   Object.defineProperty(device, '__mem', { value: mem });
   return mem;

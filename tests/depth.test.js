@@ -19,7 +19,10 @@ import { stepScene } from './lib/synth.js';
 
 const deg = Math.PI / 180;
 
-/** The centre patch of a picture looking straight down from 1 km: it must show the plate (green), not the ground (red). */
+/**
+ * The centre patch of a picture looking straight down from 1 km: it must show the plate (green), not the
+ * ground (red). Anything else (the sky, when nothing was drawn) is neither.
+ */
 async function centreIsPlate(ctx, plateFirst) {
   const env = await makeFrame(ctx, { width: 128, height: 128 });
   try {
@@ -31,8 +34,9 @@ async function centreIsPlate(ctx, plateFirst) {
     let red = 0;
     for (let y = 40; y < 88; y++) {
       for (let x = 40; x < 88; x++) {
-        const [r, g] = pixel(pic, 128, x, y);
-        if (g > r) green++; else red++;
+        const [r, g, b] = pixel(pic, 128, x, y);
+        if (g > r && g > b) green++;
+        else if (r > g) red++;
       }
     }
     return { green, red };
@@ -46,6 +50,7 @@ export const tests = [
     rule: async (ctx) => {
       for (const plateFirst of [false, true]) {
         const { green, red } = await centreIsPlate(ctx, plateFirst);
+        ctx.eq(green, 48 * 48, `plateFirst=${plateFirst}: centre pixels that show the plate`);
         ctx.eq(red, 0, `plateFirst=${plateFirst}: ${red} centre pixels show the ground through the plate (${green} show the plate)`);
       }
     },

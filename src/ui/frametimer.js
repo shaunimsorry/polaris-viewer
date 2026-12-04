@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // The frame timer overlay: GPU milliseconds per pass (timestamp queries, when the adapter
-// has them), CPU milliseconds per frame, and clusters in the frustum and drawn. It reads
+// has them), CPU milliseconds per frame, and clusters in the frustum and drawn (with occlusion: drawn
+// before the depth pyramid and after it, and the GPU time of the pyramid). It reads
 // `frame.stats()` twice a second; it does not make the frame loop run.
 
 const fmt = (v, digits = 2) => (v === null || v === undefined || Number.isNaN(v) ? 'n/a' : v.toFixed(digits));
@@ -30,13 +31,19 @@ export function createFrameTimer(el, frame) {
   function update() {
     const s = frame.stats();
     const gpu = s.gpuMs;
+    const none = 'n/a (no timestamp-query)';
+    const sum = (a, b) => (gpu && gpu[a] !== undefined ? gpu[a] + (gpu[b] || 0) : null);
+    const c = s.clusters;
     const rows = [
-      ['GPU cull', gpu ? `${fmt(gpu.cull)} ms` : 'n/a (no timestamp-query)'],
-      ['GPU draw', gpu ? `${fmt(gpu.draw)} ms` : 'n/a (no timestamp-query)'],
+      ['GPU cull', gpu ? `${fmt(sum('cull', 'cull2'))} ms` : none],
+      ...(s.occlusion ? [['GPU pyramid', gpu ? `${fmt(sum('pyramid', 'none'), 3)} ms` : none]] : []),
+      ['GPU draw', gpu ? `${fmt(sum('draw', 'draw2'))} ms` : none],
       ['CPU / frame', `${fmt(s.cpuAvgMs)} ms`],
-      ['Clusters', fmtInt(s.clusters.total)],
-      ['In frustum', fmtInt(s.clusters.inFrustum)],
-      ['Drawn', fmtInt(s.clusters.drawn)],
+      ['Clusters', fmtInt(c.total)],
+      ['In frustum', fmtInt(c.inFrustum)],
+      ...(s.occlusion
+        ? [['Drawn, phase 1', fmtInt(c.phase1)], ['Drawn, phase 2', fmtInt(c.phase2)], ['Visible', fmtInt(c.visible)]]
+        : [['Drawn', fmtInt(c.drawn)]]),
       ['GPU memory', s.gpuBytes === null ? 'n/a' : `${(s.gpuBytes / 1048576).toFixed(1)} MB`],
       ['Frames drawn', fmtInt(s.frames)],
     ];

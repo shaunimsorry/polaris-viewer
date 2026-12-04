@@ -31,14 +31,18 @@ import { warmupModel } from './warm.js';
 import { Camera, DEFAULT_LOOK, FRAME_UNIFORM_BYTES, backgroundColour, depthConvention, packFrame } from './camera.js';
 import { isBroken } from './testhooks.js';
 
+/** The passes the timestamp ring times, in this order (`new TimestampRing(device, TIMED_PASSES)`). */
+export const TIMED_PASSES = ['cull', 'draw', 'pyramid', 'cull2', 'draw2'];
+
 /**
  * @param {object} opts
  * @param {GPUDevice} opts.device
- * @param {{ scene: string, bounds: string, cull: string, flat: string }} opts.shaders WGSL texts
+ * @param {{ scene: string, bounds: string, cull: string, occlusion: string, pyramid: string, flat: string }} opts.shaders WGSL texts
  * @param {string} opts.format colour format of the target
  * @param {{ [name: string]: () => object }} opts.renderers renderer factories; the first is active
  * @param {number} [opts.msaa] 4 by default
- * @param {object} [opts.timing] timestamp ring (src/platform/gpu.js) or null
+ * @param {boolean} [opts.occlusion] two-phase culling against a depth pyramid; true by default
+ * @param {object} [opts.timing] timestamp ring (src/platform/gpu.js) over TIMED_PASSES, or null
  * @param {object} [opts.mem] byte accounting from src/platform/gpu.js (for stats only)
  * @param {object} [opts.sceneOptions] passed to the Scene (pageBytes, maxPages)
  */
@@ -65,6 +69,7 @@ export class Frame {
     this.shaders = opts.shaders;
     this.format = opts.format;
     this.msaa = opts.msaa || 4;
+    this.occlusion = opts.occlusion !== false;
     this.timing = opts.timing || null;
     this.mem = opts.mem || null;
     this.factories = opts.renderers;
@@ -101,7 +106,7 @@ export class Frame {
     this.frameBuffer = dev.createBuffer({ label: 'frame uniform', size: FRAME_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.frameGroup = dev.createBindGroup({ layout: this.frameLayout, entries: [{ binding: 0, resource: { buffer: this.frameBuffer } }] });
     this.scene = new Scene(dev, { ...this.sceneOptions, shaders: this.shaders });
-    this.culler = new Culler(dev, this.shaders);
+    this.culler = new Culler(dev, this.shaders, { occlusion: this.occlusion });
     this.renderer = this.factories[this.rendererName]();
     await Promise.all([
       this.scene.init(),
@@ -220,10 +225,12 @@ export class Frame {
     this.textures = {
       key,
       msaa: this.msaa > 1 ? this.device.createTexture({ label: 'colour msaa', size: [width, height], format: this.format, sampleCount: this.msaa, usage }) : null,
-      depth: this.device.createTexture({ label: 'depth', size: [width, height], format: this.depth.format, sampleCount: this.msaa, usage }),
+      // the depth is read by the pyramid build (occlusion)
+      depth: this.device.createTexture({ label: 'depth', size: [width, height], format: this.depth.format, sampleCount: this.msaa, usage: usage | GPUTextureUsage.TEXTURE_BINDING }),
     };
     this.textures.msaaView = this.textures.msaa ? this.textures.msaa.createView() : null;
     this.textures.depthView = this.textures.depth.createView();
+    this.culler.resize(width, height, this.msaa, this.textures.depth); // a new pyramid, and no history
   }
 
   /** Draw one picture into the target. @returns {{ cpuMs: number }} */
@@ -237,10 +244,10 @@ export class Frame {
     dev.queue.writeBuffer(this.frameBuffer, 0, this._uniform);
     const enc = dev.createCommandEncoder({ label: 'frame' });
     if (this.timing) this.timing.begin();
-    this.culler.encode(enc, { scene: this.scene, frameGroup: this.frameGroup, timing: this.timing });
+    const cull = { scene: this.scene, frameGroup: this.frameGroup, timing: this.timing };
     const targetView = this.target.view();
     const bg = backgroundColour(this.look);
-    this.renderer.render({
+    const draw = {
       encoder: enc,
       colorView: this.textures.msaaView || targetView,
       resolveView: this.textures.msaaView ? targetView : null,
@@ -251,7 +258,18 @@ export class Frame {
       frameGroup: this.frameGroup,
       culler: this.culler,
       timing: this.timing,
-    });
+    };
+    if (this.culler.twoPhase) {
+      // phase 1: what was visible last frame; the pyramid from its depth; phase 2: everything else that is visible now
+      this.culler.encodeFirst(enc, cull);
+      this.renderer.render({ ...draw, pass: 'first', draws: this.culler.draws(1) });
+      this.culler.buildPyramid(enc, this.timing);
+      this.culler.encodeSecond(enc, cull);
+      this.renderer.render({ ...draw, pass: 'second', draws: this.culler.draws(2) });
+    } else {
+      this.culler.encode(enc, cull);
+      this.renderer.render({ ...draw, pass: 'only', draws: this.culler.draws(1) });
+    }
     if (t0 - this.culler.lastPoll > 250) { this.culler.lastPoll = t0; this.culler.pollStats(enc); }
     if (this.timing) this.timing.resolve(enc);
     dev.queue.submit([enc.finish()]);
@@ -306,7 +324,9 @@ export class Frame {
       cpuMs: this.cpuMs,
       cpuAvgMs: this.cpuAvgMs,
       gpuMs: this.timing ? this.timing.latest : null,
-      clusters: { total: this.scene.numWork, inFrustum: cs.inFrustum, drawn: cs.drawn },
+      // phase1 and phase2: drawn before and after the pyramid (phase2 is 0 without occlusion); visible: after the occlusion test
+      clusters: { total: this.scene.numWork, inFrustum: cs.inFrustum, drawn: cs.drawn, phase1: cs.phase1, phase2: cs.phase2, visible: cs.visible },
+      occlusion: this.culler.occ !== null,
       gpuBytes: this.mem ? this.mem.bytes : null,
       load: this.loadPhases,
       scene: this.scene.info,

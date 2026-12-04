@@ -14,6 +14,7 @@
 
 // The viewer page (index.html): opens a GLB from a file picker, drag and drop, or ?file=<url>,
 // draws it with the flat renderer, and offers a minimal look-around (drag, wheel, Home).
+// Address options: ?file=<url>, ?msaa=1 (no multisampling), ?occlusion=0 (no occlusion culling).
 // It is a thin shell: everything it draws with lives in src/core and src/render.
 
 import { requestGpu, NoWebGpuError, TimestampRing } from '../platform/gpu.js';
@@ -23,7 +24,7 @@ import { wireFileInputs, fileParameter, checkFileUrl } from '../platform/files.j
 import { wireOrbit } from '../platform/input.js';
 import { openSource } from '../platform/source.js';
 import { loadGlb } from '../core/gltf.js';
-import { createFrame } from '../core/frame.js';
+import { createFrame, TIMED_PASSES } from '../core/frame.js';
 import { createFlatRenderer } from '../render/flat/index.js';
 import { createFrameTimer } from './frametimer.js';
 import { renderGpuPanel, loadPreference } from './gpupanel.js';
@@ -157,9 +158,10 @@ async function start() {
   const shaders = await loadShaders();
   const canvas = $('canvas');
   const { format, target, resize } = createCanvasTarget(canvas, gpu.device);
-  const timing = gpu.timestamps ? new TimestampRing(gpu.device, ['cull', 'draw']) : null;
+  const timing = gpu.timestamps ? new TimestampRing(gpu.device, TIMED_PASSES) : null;
+  const options = new URLSearchParams(location.search);
   const frame = await createFrame({
-    device: gpu.device, shaders, format, msaa: new URLSearchParams(location.search).get('msaa') === '1' ? 1 : 4, timing, mem: gpu.mem,
+    device: gpu.device, shaders, format, msaa: options.get('msaa') === '1' ? 1 : 4, occlusion: options.get('occlusion') !== '0', timing, mem: gpu.mem,
     renderers: { flat: createFlatRenderer },
   });
   app.frame = frame;

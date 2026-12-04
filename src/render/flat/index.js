@@ -18,10 +18,16 @@
 // culling (double sided materials). MSAA as the engine asks (4 by default). Normals come from
 // the screen derivatives of the camera-relative position; light is one sun plus a sky term.
 //
+// With occlusion the frame draws twice into the same targets: pass 'first' clears, keeps the
+// colour and the depth (the pyramid is built from it) and does not resolve; pass 'second' loads
+// both, draws what phase 2 found, resolves, and drops the depth. Without occlusion there is one
+// pass, 'only'. Each pass draws the lists of its phase (`frame.draws`).
+//
 // The Renderer interface (architecture note section 1):
 //   name, init(ctx), sceneChanged(), render(frame), progress(), dispose()
 // ctx:   { device, sceneLayout, frameLayout, colorFormat, depth: { format, compare }, msaa, shaders: { scene, flat }, pages }
-// frame: { encoder, colorView, resolveView, depthView, depthClear, clearColour, sceneGroup, frameGroup, culler, timing }
+// frame: { encoder, colorView, resolveView, depthView, depthClear, clearColour, sceneGroup, frameGroup, culler, timing,
+//          pass: 'only' | 'first' | 'second', draws: { lists, args, listCap } }
 
 import { composeShader } from '../../core/shadertext.js';
 
@@ -31,9 +37,9 @@ export function createFlatRenderer() {
   let ctx = null;
   let pipelines = [];
   let listLayout = null;
-  let bucketBuffers = [];
-  let groups = null;
-  let groupsVersion = -1;
+  let bucketBuffers = []; // [phase][bucket]: the first entry of the bucket's list, as a uniform
+  let groups = [null, null]; // [phase][bucket]: bind groups of the lists
+  let groupLists = [null, null]; // the buffer each phase's groups were made for
 
   async function init(c) {
     ctx = c;
@@ -57,43 +63,49 @@ export function createFlatRenderer() {
       depthStencil: { format: c.depth.format, depthWriteEnabled: true, depthCompare: c.depth.compare },
       multisample: { count: c.msaa },
     })));
-    bucketBuffers = [0, 1, 2].map((b) => dev.createBuffer({ label: `flat bucket ${b}`, size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    bucketBuffers = [0, 1].map((phase) => [0, 1, 2].map((b) => dev.createBuffer({ label: `flat bucket ${b} of phase ${phase + 1}`, size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })));
   }
 
-  function listGroups(culler) {
-    if (groupsVersion === culler.version && groups) return groups;
-    groups = bucketBuffers.map((buffer, b) => {
-      ctx.device.queue.writeBuffer(buffer, 0, new Uint32Array([culler.bucketBase(b), 0, 0, 0]));
+  /** The bind groups of a phase's three lists; made again when the cull replaced its buffers. */
+  function listGroups(phase, draws) {
+    if (groupLists[phase] === draws.lists && groups[phase]) return groups[phase];
+    groups[phase] = bucketBuffers[phase].map((buffer, b) => {
+      ctx.device.queue.writeBuffer(buffer, 0, new Uint32Array([b * draws.listCap, 0, 0, 0]));
       return ctx.device.createBindGroup({
         layout: listLayout,
-        entries: [{ binding: 0, resource: { buffer: culler.buf.lists } }, { binding: 1, resource: { buffer } }],
+        entries: [{ binding: 0, resource: { buffer: draws.lists } }, { binding: 1, resource: { buffer } }],
       });
     });
-    groupsVersion = culler.version;
-    return groups;
+    groupLists[phase] = draws.lists;
+    return groups[phase];
   }
 
   function render(f) {
+    const first = f.pass === 'first';
+    const second = f.pass === 'second';
+    const timed = f.timing && f.timing.writes(second ? 'draw2' : 'draw', 'both');
     const pass = f.encoder.beginRenderPass({
-      label: 'flat',
+      label: `flat ${f.pass}`,
       colorAttachments: [{
         view: f.colorView,
-        resolveTarget: f.resolveView || undefined,
+        // the first pass of two does not resolve: the colour stays in the multisampled texture for the second
+        resolveTarget: first ? undefined : (f.resolveView || undefined),
         clearValue: f.clearColour,
-        loadOp: 'clear',
-        storeOp: f.resolveView ? 'discard' : 'store',
+        loadOp: second ? 'load' : 'clear',
+        storeOp: first || !f.resolveView ? 'store' : 'discard',
       }],
-      depthStencilAttachment: { view: f.depthView, depthClearValue: f.depthClear, depthLoadOp: 'clear', depthStoreOp: 'discard' },
-      ...(f.timing && f.timing.writes('draw', 'both') ? { timestampWrites: f.timing.writes('draw', 'both') } : {}),
+      // the depth of the first pass is read by the pyramid build and by the second pass
+      depthStencilAttachment: { view: f.depthView, depthClearValue: f.depthClear, depthLoadOp: second ? 'load' : 'clear', depthStoreOp: first ? 'store' : 'discard' },
+      ...(timed ? { timestampWrites: timed } : {}),
     });
     if (f.culler.numWork > 0) {
-      const lists = listGroups(f.culler);
+      const lists = listGroups(second ? 1 : 0, f.draws);
       pass.setBindGroup(0, f.sceneGroup);
       pass.setBindGroup(1, f.frameGroup);
       for (let b = 0; b < 3; b++) {
         pass.setPipeline(pipelines[b]);
         pass.setBindGroup(2, lists[b]);
-        pass.drawIndirect(f.culler.buf.args, b * 16);
+        pass.drawIndirect(f.draws.args, b * 16);
       }
     }
     pass.end();
@@ -105,6 +117,6 @@ export function createFlatRenderer() {
     sceneChanged() {},
     render,
     progress: () => 1, // a raster renderer is always complete
-    dispose() { for (const b of bucketBuffers) b.destroy(); bucketBuffers = []; groups = null; },
+    dispose() { for (const phase of bucketBuffers) for (const b of phase) b.destroy(); bucketBuffers = []; groups = [null, null]; groupLists = [null, null]; },
   };
 }
