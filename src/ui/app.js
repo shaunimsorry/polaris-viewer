@@ -382,6 +382,11 @@ async function start() {
   const notes = createNotesBadge({ button: $('notesBtn'), panel: $('notes') });
   wireLoadNotes(frame, notes);
   wireStartSun(frame); // a file's directional light sets the start sun on first open (before any file is opened)
+  // orbit stops above the ground: the ground probe is made in the background once a file is shown, and a reload tells the flycam the new box
+  frame.on('swap', (e) => {
+    if (e && e.reload && e.info) frame.flycam.setBox(e.info.box);
+    frame.ensureProbe().catch(() => {});
+  });
   app.notes = notes;
 
   // the containers of the panels, shown with the buttons and with T and N and M; their modules fill them
