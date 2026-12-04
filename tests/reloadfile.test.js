@@ -21,7 +21,7 @@ import { makeFrame, openBytes, readPixels, diffPictures } from './lib/engine.js'
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData, gridData } from './lib/synth.js';
 import { loadGlb } from '../src/core/gltf.js';
-import { reloadFile, createFileWatcher, retryError } from '../src/ui/reloadfile.js';
+import { reloadFile, createFileWatcher, retryError, binReadMs } from '../src/ui/reloadfile.js';
 
 const deg = Math.PI / 180;
 const FRONT = { target: [0, 1, 0], distance: 14, azimuth: 0, elevation: 15 * deg };
@@ -40,6 +40,14 @@ function scene(n) {
     w.node({ mesh: left, translation: [-3, 0.5, n * 1.2 - 1] }),
     w.node({ mesh: right, translation: [3, 0.5, 0] }),
   ]);
+  return w.build();
+}
+
+/** A file with nodes and a camera and nothing to draw: no buffers, so no BIN chunk. */
+function cameraOnly() {
+  const w = new GlbWriter();
+  const camera = w.camera({ type: 'perspective', perspective: { yfov: 0.6, znear: 0.1 } });
+  w.scene([w.node({ name: 'Eye', camera, translation: [0, 1.6, 5] }), w.node({ name: 'Empty' })]);
   return w.build();
 }
 
@@ -192,6 +200,30 @@ export const tests = [
         await sleep(30);
         env.done();
       }
+    },
+  },
+  {
+    name: 'reloadfile: a GLB with no BIN chunk (nodes and a camera only) is opened and reloaded without an error, and its read time is 0',
+    break: 'open-no-bin-crashes',
+    rule: async (ctx) => {
+      const env = await makeFrame(ctx, SMALL);
+      try {
+        const f = env.frame;
+        const bytes = cameraOnly();
+        // the page's first open: read and parse, build, load; the read time it shows comes from `binReadMs`
+        const first = await loadGlb(bytes, { readBin: true, streamBin: true });
+        ctx.eq(first.bin, null, 'the BIN of a file that has none');
+        const info = await f.load(first.model, first.bin);
+        ctx.eq(info.nodes, 2, 'nodes of the file that was opened');
+        ctx.eq(binReadMs(first.bin), 0, 'the read time of a file with no BIN');
+        // and the reload of such a file
+        const file = fakeFile(cameraOnly());
+        file.save(cameraOnly());
+        const stat = { size: file.bytes.byteLength, lastModified: file.version };
+        const r = await within(3000, 'the reload', reloadFile({ frame: f, live: file, isCurrent: () => true, job: jobFor(stat), checked: () => null }));
+        ctx.eq(r.nodes, 2, 'nodes after the reload');
+        ctx.eq(r.readMs, 0, 'the read time shown for the reload');
+      } finally { env.done(); }
     },
   },
 ];

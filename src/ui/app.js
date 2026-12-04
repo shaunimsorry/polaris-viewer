@@ -27,7 +27,7 @@ import { wireFileInputs, fileParameter, checkFileUrl, canPickHandle, pickHandle 
 import { wireInput } from '../platform/input.js';
 import { openSource } from '../platform/source.js';
 import { loadGlb } from '../core/gltf.js';
-import { createFileWatcher } from './reloadfile.js';
+import { createFileWatcher, binReadMs, reloadFailureText } from './reloadfile.js';
 import { handleLive, serverLive } from '../platform/live.js';
 import { saveHandle, loadHandle, allowRead } from '../platform/handlestore.js';
 import { createFrame, TIMED_PASSES } from '../core/frame.js';
@@ -131,13 +131,15 @@ function renderWatch() {
   chip.title = detail;
 }
 
-const reloadMsg = (text) => {
+/** Show why a reload failed (`error`: an Error), or hide the message (no error). */
+const reloadMsg = (error) => {
   const box = $('reloadMsg');
   box.textContent = '';
-  if (!text) { box.style.display = 'none'; return; }
+  if (!error) { box.style.display = 'none'; return; }
+  const { head, tail } = reloadFailureText(error);
   const b = document.createElement('b');
-  b.textContent = 'The file could not be reloaded. ';
-  box.append(b, `${text} The picture shows the last good version; the next save is tried automatically.`);
+  b.textContent = head;
+  box.append(b, `${error.message || String(error)}${tail}`);
   box.style.display = 'block';
 };
 
@@ -182,8 +184,8 @@ async function startWatching({ handle, url, label, baseline }) {
   const entry = { live, watcher, label, off: () => {} };
   app.watch = entry;
   for (const ev of ['state', 'change', 'error']) watcher.on(ev, () => { renderWatch(); });
-  watcher.on('error', (e) => reloadMsg(e.error.message));
-  watcher.on('reload', () => reloadMsg(''));
+  watcher.on('error', (e) => reloadMsg(e.error));
+  watcher.on('reload', () => reloadMsg(null));
   entry.off = live.subscribe((since) => watcher.notify(since));
   await watcher.start(baseline);
   renderWatch();
@@ -212,7 +214,7 @@ async function openInput(input, label, opts = {}) {
   const latest = () => mine === openCount;
   const t0 = performance.now();
   hideMessage();
-  reloadMsg('');
+  reloadMsg(null);
   stopWatching();
   app.notWatched = null;
   renderWatch();
@@ -246,7 +248,7 @@ async function openInput(input, label, opts = {}) {
     await frame.whenIdle();
     const t2 = performance.now();
     const p = {
-      read: phases.readMs + bin.ms, // the BIN is read while the model is built and the first parts go up, so the rows overlap
+      read: phases.readMs + binReadMs(bin), // the BIN is read while the model is built and the first parts go up, so the rows overlap
       parse: phases.decodeMs + phases.parseMs,
       model: phases.buildMs + phases.boundsMs + marks.plan + marks.tables,
       upload: marks.binUpload + marks.upload,
@@ -358,7 +360,7 @@ async function start() {
     if (w.watcher.paused) w.watcher.resume(); else w.watcher.pause();
     renderWatch();
   });
-  $('reloadMsg').addEventListener('click', () => reloadMsg(''));
+  $('reloadMsg').addEventListener('click', () => reloadMsg(null));
   document.body.addEventListener('dragover', () => document.body.classList.add('dragging'));
   for (const ev of ['dragleave', 'drop']) document.body.addEventListener(ev, () => document.body.classList.remove('dragging'));
   app.openInput = openInput;

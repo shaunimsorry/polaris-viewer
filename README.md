@@ -28,7 +28,7 @@ Save the GLB again in the tool that made it and the new picture appears within a
 - After a page reload the page offers one click to open the same file again (the browser may ask once to allow reading it).
 - A file that is saved again while it is being read is read again, never shown half old and half new, and two quick saves in a row give one reload of the last one. A file that is gone for 5 s is called missing in the bar; if it comes back it is reloaded. When the graphics memory cannot hold the old and the new version together, the old picture is dropped first (a blank moment, with a notice) and the new one is loaded in its place.
 - The small server answers only requests whose `Host` is `127.0.0.1` or `localhost` with its own port, and opens the file only for the moment each part is read, so the tool that saves the file can still rename a temporary file over it.
-- Known limits: every open viewer tab keeps one of the browser's six connections to the server for its change messages, so with six or more tabs on the server at once the reads of a reload can wait; a file system with 2 s file times (FAT32) can hide a save of the same size within 2 s of the last one.
+- Known limits: every open viewer tab keeps one of the browser's six connections to the server for its change messages, so with six or more tabs on the server at once the reads of a reload can wait; a file system with 2 s file times (FAT32) can hide a save of the same size within 2 s of the last one; Windows refuses to rename a file onto one that is open, so a save that lands in the fraction of a second while Polaris reads the previous save can be refused ("access denied" in the tool that saves): saving again works.
 
 ## Controls
 

@@ -64,29 +64,48 @@ function fakeDocument() {
 /**
  * The helper's `/file` and `/file-stat` as `fetch` sees them: a file the test saves again with `save(bytes)`, a strong ETag
  * of its version, ranges, and If-Range honoured (a range read that names another version gets the whole file). `short`
- * makes a range answer carry fewer bytes than it announces. `requests` records what was asked.
+ * makes a range answer carry fewer bytes than it announces; `cut` (the ETag text the answer began with) makes the body
+ * break off with a network error, as the browser reports an answer that ends before its Content-Length; `ignoreIfRange` makes a range answer name the file's own
+ * ETag whatever If-Range said. `requests` records what was asked, and `unread()` counts the bodies given out that were
+ * neither read to the end nor cancelled (each holds one of the browser's connections to the server).
  */
 function fakeHelper(bytes) {
   const h = {
-    bytes, version: 1, short: false, requests: [],
+    bytes, version: 1, short: false, cut: '', ignoreIfRange: false, requests: [], opened: 0, finished: 0,
     save(next) { h.bytes = next; h.version++; },
     etag: () => `"v${h.version}"`,
+    unread: () => h.opened - h.finished,
+    body(data, breaks = false) {
+      h.opened++;
+      let done = false;
+      let sent = false;
+      const finish = () => { if (!done) { done = true; h.finished++; } };
+      return new ReadableStream({
+        pull(controller) {
+          if (!sent) { sent = true; controller.enqueue(data); return; }
+          finish();
+          if (breaks) controller.error(new TypeError('network error')); else controller.close();
+        },
+        cancel() { finish(); },
+      });
+    },
     async fetch(url, init = {}) {
       const path = new URL(url, 'http://127.0.0.1/').pathname;
       const method = init.method || 'GET';
       const headers = init.headers || {};
       h.requests.push({ method, path, headers: { ...headers } });
       if (path === '/file-stat') return new Response(JSON.stringify({ size: h.bytes.byteLength, mtimeUs: h.version }), { status: 200 });
-      const base = { 'accept-ranges': 'bytes', etag: h.etag() };
+      const base = { 'accept-ranges': 'bytes', etag: (method !== 'HEAD' && h.cut) || h.etag() };
       if (method === 'HEAD') return new Response(null, { status: 200, headers: { ...base, 'content-length': String(h.bytes.byteLength) } });
       const m = /^bytes=(\d+)-(\d+)$/.exec(headers.Range || '');
-      if (!m || (headers['If-Range'] && headers['If-Range'] !== h.etag())) {
-        return new Response(h.bytes, { status: 200, headers: { ...base, 'content-length': String(h.bytes.byteLength) } });
+      if (!m || (headers['If-Range'] && headers['If-Range'] !== h.etag() && !h.ignoreIfRange && !h.cut)) {
+        return new Response(h.body(h.bytes), { status: 200, headers: { ...base, 'content-length': String(h.bytes.byteLength) } });
       }
       const lo = Number(m[1]);
       const hi = Math.min(Number(m[2]), h.bytes.byteLength - 1);
       const body = h.bytes.subarray(lo, hi + 1);
-      return new Response(h.short ? body.subarray(0, body.byteLength - 2) : body, {
+      const sent = h.short ? body.subarray(0, body.byteLength - 2) : h.cut ? body.subarray(0, body.byteLength >> 1) : body;
+      return new Response(h.body(sent, h.cut), {
         status: 206,
         headers: { ...base, 'content-range': `bytes ${lo}-${hi}/${h.bytes.byteLength}`, 'content-length': String(body.byteLength) },
       });
@@ -264,6 +283,49 @@ export const tests = [
         helper.short = false;
         const fine = await (await live.open(await live.stat())).read(0, 16);
         ctx.eq(fine.byteLength, 16, 'a read of a file that did not change');
+      });
+    },
+  },
+  {
+    name: 'live: on the helper path a read that breaks off with any error (the browser\'s TypeError for a body cut short) is a retry when the file now differs from the version that was opened; with the file unchanged it is a real failure',
+    break: 'helper-cut-body-not-retry',
+    rule: async (ctx) => {
+      const helper = fakeHelper(fileBytes(1));
+      await withHelperFetch(helper, async () => {
+        const live = await serverLive('/file', { fetchFn: (u, i) => helper.fetch(u, i), eventSourceClass: undefined, doc: null });
+        helper.cut = helper.etag(); // the answers begin as the version that was opened and break off
+        let source = await live.open(await live.stat());
+        helper.save(fileBytes(3)); // saved while the answer is read: the helper ends the answer short, the browser says TypeError
+        const cut = await ctx.throws(() => source.read(0, 16), 'a read whose body breaks off after a save');
+        ctx.eq(cut.retry, true, 'a body cut short by a save: retry');
+        source = await live.open(await live.stat());
+        helper.cut = helper.etag();
+        const real = await ctx.throws(() => source.read(0, 16), 'a read whose body breaks off with the file unchanged');
+        ctx.assert(!real.retry, 'a body cut short with the file unchanged is a failure, not a retry');
+        ctx.assert(real instanceof TypeError, `the failure is the browser's own error: ${real}`);
+      });
+    },
+  },
+  {
+    name: 'live: a read that finds the file changed leaves no unread response body behind, on the whole-file answer and on a range answer of another version',
+    break: 'changed-body-not-cancelled',
+    rule: async (ctx) => {
+      const helper = fakeHelper(fileBytes(1));
+      await withHelperFetch(helper, async () => {
+        const live = await serverLive('/file', { fetchFn: (u, i) => helper.fetch(u, i), eventSourceClass: undefined, doc: null });
+        let source = await live.open(await live.stat());
+        ctx.eq((await source.read(0, 16))[0], 1, 'a read of the version that was opened');
+        ctx.eq(helper.unread(), 0, 'bodies left unread after a good read');
+        helper.save(fileBytes(2)); // If-Range fails: the answer is the whole new file
+        const e1 = await ctx.throws(() => source.read(16, 16), 'a read after a save');
+        ctx.eq(e1.retry, true, 'the retry');
+        ctx.eq(helper.unread(), 0, 'bodies left unread after the whole-file answer of a changed file');
+        helper.ignoreIfRange = true; // a range answer that names the new version
+        source = await live.open(await live.stat());
+        helper.save(fileBytes(3));
+        const e2 = await ctx.throws(() => source.read(16, 16), 'a range read answered by another version');
+        ctx.eq(e2.retry, true, 'the retry');
+        ctx.eq(helper.unread(), 0, 'bodies left unread after a range answer of a changed file');
       });
     },
   },

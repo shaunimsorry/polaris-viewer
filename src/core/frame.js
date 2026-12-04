@@ -312,7 +312,7 @@ export class Frame {
   /**
    * The fallback of a reload that ran out of GPU memory beside the old scene: free the old scene, then load the
    * model into the scene that is drawn. The picture is blank until `commit`; the camera stays. Failing now leaves
-   * the scene empty, as a failed first load does. `discard` cannot bring the old version back: it only lets the
+   * the scene empty, as a failed first load does, and the error has `pictureLost` set. `discard` cannot bring the old version back: it only lets the
    * next load go on, and what is loaded stays.
    */
   async _stageInPlace(model, bin, note, phases, { release, mem, peakBefore, bytesBefore, hadFile }) {
@@ -337,7 +337,10 @@ export class Frame {
       this.invalidate();
       if (mem) mem.peak = Math.max(peakBefore, mem.peak);
       release();
-      throw loadError(failure, gpu.text);
+      const error = loadError(failure, gpu.text);
+      const out = error instanceof Error ? error : new Error(String(error));
+      out.pictureLost = true; // the old version is gone and the new one is not there: the page must not say the last good version is shown
+      throw out;
     }
     let finished = false;
     const once = () => { if (finished) throw new Error('this staged reload was already committed or discarded'); finished = true; };

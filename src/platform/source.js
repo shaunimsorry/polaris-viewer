@@ -173,6 +173,14 @@ async function streamInto(response, target, at, expected, url) {
 
 const changed = (href) => new SourceError('changed', `${href}: the file changed while reading`);
 
+/** The error for a response that names another version of the file. Its body is cancelled first: unread, the browser keeps the connection until the body is collected. */
+async function changedAfter(res, href) {
+  if (!isBroken('changed-body-not-cancelled')) { // planted break: the whole new file is left unread on its connection
+    try { await res.body?.cancel(); } catch { /* already closed */ }
+  }
+  return changed(href);
+}
+
 /** The Last-Modified header of `res` in milliseconds, or null. */
 function lastModifiedOf(res) {
   const lm = Date.parse(res.headers.get('last-modified') || '');
@@ -264,7 +272,7 @@ async function urlSource(url, sliceBytes, signal) {
       if (res.status === 206) {
         if (check) {
           const m = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(res.headers.get('content-range') || '');
-          if (!sameFile(res) || (m && (Number(m[1]) !== offset || (m[3] !== '*' && Number(m[3]) !== size)))) throw changed(href);
+          if (!sameFile(res) || (m && (Number(m[1]) !== offset || (m[3] !== '*' && Number(m[3]) !== size)))) throw await changedAfter(res, href);
         }
         const buf = new Uint8Array(length);
         await streamInto(res, buf, 0, length, href);
@@ -274,7 +282,7 @@ async function urlSource(url, sliceBytes, signal) {
         // Either the file changed (a failed If-Range gets the new file in full) or the server
         // ignores Range. In the second case this one full body is kept and every later read
         // is served from memory: the file is never downloaded again.
-        if (check && !sameFile(res)) throw changed(href);
+        if (check && !sameFile(res)) throw await changedAfter(res, href);
         whole = wholeBody(res, size);
         return (await whole).subarray(offset, offset + length);
       }

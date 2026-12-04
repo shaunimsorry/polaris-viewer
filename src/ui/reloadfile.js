@@ -27,6 +27,20 @@ import { isBroken } from '../core/testhooks.js';
 export const sameStat = (a, b) => a !== null && b !== null && a.size === b.size && a.lastModified === b.lastModified;
 export const retryError = (message) => Object.assign(new Error(message), { retry: true });
 
+/** How long the BIN took to read: 0 for a file with no BIN chunk (cameras and empty nodes only), which has no stream to time. */
+export const binReadMs = (bin) => (isBroken('open-no-bin-crashes') ? bin.ms : (bin ? bin.ms : 0)); // planted break: a file with no BIN fails on `bin.ms`
+
+/**
+ * What the page says when a reload failed: `{ head, tail }` around the error's own text. Normally the picture still shows
+ * the last good version. When the reload fell back to loading in place and that failed too (`error.pictureLost`), the old
+ * version was already dropped, so the message says the picture could not be loaded.
+ */
+export function reloadFailureText(error) {
+  const lost = Boolean(error && error.pictureLost) && !isBroken('reload-failure-text-says-last-good'); // planted break: the message claims a picture that is gone
+  if (lost) return { head: 'The picture could not be loaded. ', tail: ' The old version was dropped to make room, so nothing is shown now; the next save is tried automatically.' };
+  return { head: 'The file could not be reloaded. ', tail: ' The picture shows the last good version; the next save is tried automatically.' };
+}
+
 /**
  * Reload the open file from `live`. The watcher calls it once the file is settled and checked. Resolves with the
  * numbers of the reload (phase times, bytes, `info` of the scene); rejects with an error that has `retry` set when
@@ -83,7 +97,7 @@ export async function reloadFile({ frame, live, isCurrent, job, checked, binPart
     detectMs,
     stableMs: job.stableMs,
     checkMs: v.ms,
-    readMs: bin.ms,
+    readMs: binReadMs(bin),
     parseMs: phases.buildMs + phases.boundsMs,
     tablesMs: marks.plan + marks.tables,
     uploadMs: marks.binUpload + marks.upload,

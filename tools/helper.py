@@ -29,7 +29,7 @@ and runs until Ctrl-C. For that file it also answers /file-stat (size and time) 
 (Server-Sent Events: the file is looked at every 100 ms and a message is pushed when it changes;
 tools/ssecheck.py checks both). /file carries a strong ETag and honours If-Range, is opened so that an editor
 can still save over it (rename onto it) while it is read, and every request must name 127.0.0.1 or localhost
-with this server's port in its Host header. The browser is opened through the standard library, outside any
+with this server's port in its Host header (the bare name when the port is 80). The browser is opened through the standard library, outside any
 job, so it outlives the server; the helper starts no other process and ends none.
 
 `test` checks the code under src/core/ for browser services, serves the allow-listed
@@ -1277,6 +1277,15 @@ def _byte_range(header, size):
     return False if start > end or start >= size else (start, end)
 
 
+def _allowed_hosts(port):
+    """The Host header values that name this server: 127.0.0.1 and localhost with its port. Browsers leave the port
+    out of Host when it is the scheme's default, so at port 80 the bare names are this server too."""
+    hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
+    if port == 80 and not _sse_break('helper-host-port80-refused'):  # planted defect: at port 80 every request is refused
+        hosts |= {'127.0.0.1', 'localhost'}
+    return hosts
+
+
 def _viewer_handler(base, watch, file_path):
     """The static handler plus the routes of a watched file.
 
@@ -1294,8 +1303,7 @@ def _viewer_handler(base, watch, file_path):
             if _sse_break('helper-host-unchecked'):
                 return True
             host = (self.headers.get('Host') or '').strip().lower()
-            port = self.server.server_address[1]
-            return host in (f'127.0.0.1:{port}', f'localhost:{port}')
+            return host in _allowed_hosts(self.server.server_address[1])
 
         def _refuse_host(self, send_body=True):
             self._send(403, b'refused host', send_body=send_body)
@@ -1377,7 +1385,12 @@ def _viewer_handler(base, watch, file_path):
                 # while the reader is slow, and a piece of another version is never sent under this ETag.
                 at = start
                 while at <= end:
-                    piece = _read_piece(file_path, key, at, min(end - at + 1, _PIECE_BYTES))
+                    try:
+                        piece = _read_piece(file_path, key, at, min(end - at + 1, _PIECE_BYTES))
+                    except OSError:
+                        if _sse_break('helper-open-error-escapes'):
+                            raise  # planted defect: a file that cannot be opened mid-answer ends the handler with a traceback
+                        piece = None  # an editor deleted the file and has not put the new one in yet: the file changed
                     if not piece:
                         self.close_connection = True  # the file changed: the answer ends short, and the reader reads again
                         return

@@ -371,6 +371,63 @@ def rule_only_requests_that_name_this_server_are_answered():
                 need(status == 403, f'{method} {path} with Host {host!r} answered {status}, not 403')
 
 
+def rule_a_file_that_cannot_be_opened_in_the_middle_of_an_answer_is_a_changed_piece():
+    size = 24 * 1024 * 1024
+    with served(first_size=size) as (server, port, replace):
+        escaped = []
+
+        def handle_error(request, client_address):  # what the owner's console would print
+            exc = sys.exc_info()[1]
+            if not isinstance(exc, (ConnectionError, TimeoutError)):
+                escaped.append(f'{type(exc).__name__}: {exc}')
+
+        server.handle_error = handle_error
+        sock = socket.create_connection(('127.0.0.1', port), timeout=10)
+        try:
+            sock.sendall(f'GET /file HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n'.encode('ascii'))
+            got = b''
+            while len(got) < 64 * 1024:
+                part = sock.recv(64 * 1024)
+                need(part, 'the server closed the connection before sending the file')
+                got += part
+            time.sleep(0.3)  # the server is stuck in the middle of the first piece
+            os.remove(server.watch.path)  # an editor that saves by deleting the file and then renaming the new one in: for a moment there is no file
+            while True:
+                try:
+                    part = sock.recv(1 << 20)
+                except OSError:
+                    break
+                if not part:
+                    break
+                got += part
+        finally:
+            sock.close()
+        time.sleep(0.3)
+        body = got.split(b'\r\n\r\n', 1)[1]
+        need(len(body) < size, 'the whole body arrived although the file was deleted in the middle of it')
+        need(not escaped, f'the handler ended with an error the owner would see in the console: {escaped}')
+
+
+def rule_the_bare_host_is_accepted_at_port_80():
+    with served() as (server, port, replace):
+        need(helper._allowed_hosts(80) >= {'127.0.0.1', 'localhost', '127.0.0.1:80', 'localhost:80'}, f'at port 80 the allowed hosts are {sorted(helper._allowed_hosts(80))}')
+        need(not (helper._allowed_hosts(8080) & {'127.0.0.1', 'localhost'}), f'at port 8080 a Host without a port must be refused: {sorted(helper._allowed_hosts(8080))}')
+        # the real handler, as it would answer when listening on port 80 (the test server cannot be sure to bind it)
+        listening = server.server_address
+        server.server_address = ('127.0.0.1', 80)
+        try:
+            for host in ('127.0.0.1', 'localhost', 'LocalHost'):
+                status = ask(port, 'GET', '/file-stat', {'Host': host})[0]
+                need(status == 200, f'GET /file-stat with Host {host!r} at port 80 answered {status}')
+            for host in (f'127.0.0.1:{port}', 'evil.example', '127.0.0.1.evil.example'):
+                status = ask(port, 'GET', '/file-stat', {'Host': host})[0]
+                need(status == 403, f'GET /file-stat with Host {host!r} at port 80 answered {status}, not 403')
+        finally:
+            server.server_address = listening
+        status = ask(port, 'GET', '/file-stat', {'Host': '127.0.0.1'})[0]
+        need(status == 403, f'a Host without a port at port {port} answered {status}, not 403')
+
+
 RULES = [
     ('stat follows the file', rule_stat_follows_the_file, 'stat-frozen'),
     ('a change is pushed within half a second', rule_change_is_pushed_quickly, 'no-push'),
@@ -384,6 +441,8 @@ RULES = [
     ('a rename onto the file works while the file is being read', rule_a_rename_onto_the_file_works_while_it_is_read, 'helper-open-blocks-rename'),
     ('a file saved in the middle of an answer is never sent torn', rule_a_file_saved_in_the_middle_of_an_answer_is_never_sent_torn, 'helper-piece-unchecked'),
     ('only requests that name this server in Host are answered', rule_only_requests_that_name_this_server_are_answered, 'helper-host-unchecked'),
+    ('a file that cannot be opened in the middle of an answer is a changed piece, not a traceback', rule_a_file_that_cannot_be_opened_in_the_middle_of_an_answer_is_a_changed_piece, 'helper-open-error-escapes'),
+    ('a Host without a port is accepted when the port is 80, and only then', rule_the_bare_host_is_accepted_at_port_80, 'helper-host-port80-refused'),
 ]
 
 

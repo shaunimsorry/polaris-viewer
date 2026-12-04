@@ -23,6 +23,7 @@ import { FRAME_STALL_MS } from '../src/core/limits.js';
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData, gridData } from './lib/synth.js';
 import { loadGlb } from '../src/core/gltf.js';
+import { reloadFailureText } from '../src/ui/reloadfile.js';
 
 const deg = Math.PI / 180;
 const FRONT = { target: [0, 1, 0], distance: 14, azimuth: 0, elevation: 15 * deg };
@@ -468,6 +469,45 @@ export const tests = [
         ctx.eq(second.fellBack, false, 'the next reload, with room, builds beside the old scene');
         await second.commit();
         ctx.eq(notices.length, 1, 'notices after the next reload');
+      } finally {
+        device.createBuffer = make;
+        env.done();
+      }
+    },
+  },
+  {
+    name: 'reload: when the fallback load in place fails too, the error says the picture is gone, and the message does not claim that the last good version is shown',
+    break: 'reload-failure-text-says-last-good',
+    rule: async (ctx) => {
+      const notices = [];
+      const env = await makeFrame(ctx, { ...SMALL, extra: { onNotice: (t) => notices.push(t) } });
+      const device = env.device;
+      const make = device.createBuffer;
+      try {
+        const f = env.frame;
+        const mem = f.mem;
+        await openBytes(f, twoBoxes(1));
+        await f.whenIdle();
+        // a GPU that cannot give a geometry page (1 MiB or more): the new version fits neither beside the old scene nor in its place
+        device.createBuffer = (desc) => {
+          if (desc.size >= (1 << 20)) throw new RangeError('out of memory (the limit of this test)');
+          return make.call(device, desc);
+        };
+        const { model, bin } = await parse(twoBoxes(2));
+        const e = await ctx.throws(() => f.stageReload(model, bin), 'a reload that fits nowhere');
+        ctx.eq(notices.length, 1, 'notices: the fallback was tried');
+        ctx.eq(e.pictureLost, true, 'the error says the old version is gone: ');
+        ctx.eq(f.scene.info, null, 'the scene is empty');
+        const lost = reloadFailureText(e);
+        ctx.assert(/could not be loaded/.test(lost.head), `the message says the picture could not be loaded: ${lost.head}`);
+        ctx.assert(!/last good version/.test(lost.head + lost.tail), `the message must not claim a last good version: ${lost.tail}`);
+        const plain = reloadFailureText(new Error('the file changed'));
+        ctx.assert(/could not be reloaded/.test(plain.head) && /last good version/.test(plain.tail), `an ordinary failed reload keeps the last good version: ${plain.head}${plain.tail}`);
+        // memory is back: the next reload works
+        device.createBuffer = make;
+        const next = await parse(twoBoxes(1));
+        await (await f.stageReload(next.model, next.bin)).commit();
+        ctx.eq(f.scene.info.nodes, 3, 'the scene after the next reload');
       } finally {
         device.createBuffer = make;
         env.done();

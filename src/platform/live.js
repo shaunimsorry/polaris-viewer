@@ -114,9 +114,15 @@ export function handleLive(handle, { observerClass = globalThis.FileSystemObserv
   return timed(live);
 }
 
-/** A byte source whose reads fail with `retry` when `isChange(error)` says the file is not the version the source was opened for. */
+/**
+ * A byte source whose reads fail with `retry` when `isChange(error)` (a function, or an async one) says the file is not
+ * the version the source was opened for. An error that already has `retry` is passed on as it is.
+ */
 function guard(source, isChange, message) {
-  const turn = (e) => { throw isChange(e) && !isBroken('helper-changed-not-retry') ? retryError(message) : e; }; // planted break: a read that finds the file changed is an error, not a retry
+  const turn = async (e) => { // planted break: a read that finds the file changed is an error, not a retry
+    if (e && e.retry) throw e;
+    throw (await isChange(e)) && !isBroken('helper-changed-not-retry') ? retryError(message) : e;
+  };
   const read = source.read;
   source.read = async (offset, length) => {
     try {
@@ -131,7 +137,7 @@ function guard(source, isChange, message) {
       try {
         yield* slices.call(source, offset, length);
       } catch (e) {
-        turn(e);
+        await turn(e);
       }
     };
   }
@@ -168,7 +174,14 @@ export async function serverLive(url, { fetchFn = globalThis.fetch.bind(globalTh
     connected: false,
     stat: look,
     async open(stat) {
-      const source = guard(await openSource(base.href), servedChanged, 'the file changed while it was being read');
+      // A read that breaks off is the file changed under the reader whenever a fresh look at the file differs from
+      // `stat`, whatever the error is: the helper ends an answer short when it sees the file change, and the browser
+      // reports that as a TypeError (a body cut short), not as a size error. An error with the file unchanged is real.
+      const changedSince = async () => {
+        if (isBroken('helper-cut-body-not-retry')) return false; // planted break: only a size or version error is a retry
+        try { return !same(await look(), stat); } catch { return false; }
+      };
+      const source = guard(await openSource(base.href), async (e) => servedChanged(e) || changedSince(), 'the file changed while it was being read');
       const after = await look();
       if (!same(after, stat)) throw retryError('the file changed before it could be read');
       return source;
