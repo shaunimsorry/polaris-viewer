@@ -44,6 +44,7 @@ The buttons at the top choose the camera mode; the keys 1 to 4 do the same.
 - In Walk, Drive and Free, click the view to capture the mouse and move it to look. Esc gives the mouse back. While the mouse is captured the panels cannot be clicked and a click does not pick: press Esc first.
 - W A S D or the arrow keys move; in Free, E goes up and Q goes down. Hold Shift for ten times the speed.
 - Walk and Drive follow the ground under you and glide over steps. Walls are not solid yet: you can walk and fly through them.
+- Choosing Walk or Drive from Orbit or Free puts you on the ground under the middle of the picture, looking the same way with the view levelled; if that is a wall you stand one metre in front of it, and if it is a roof you stand on the roof. When the middle of the picture is the sky you start under the point Orbit was turning round. Switching between Walk and Drive does not move you.
 - Home (button, the Home key or H) returns to the start view. The list of cameras cuts to a camera of the file, by the name of its node.
 - The Frame timer shows the view mode, the mode, the speed, the eye height above the ground, what the ground check costs, and the GPU time of every pass the view mode draws with.
 
