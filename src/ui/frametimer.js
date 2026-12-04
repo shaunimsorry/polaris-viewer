@@ -22,7 +22,7 @@
 import { isBroken } from '../core/testhooks.js';
 
 /** The passes the core times itself; every other name in `gpuMs` belongs to the view mode shown. */
-const CORE_PASSES = ['cull', 'draw', 'pyramid0', 'pyramid', 'cull2', 'draw2'];
+const CORE_PASSES = ['cull', 'draw', 'pyramid0', 'pyramid', 'cull2', 'draw2', 'index', 'index2'];
 
 const fmt = (v, digits = 2) => (v === null || v === undefined || Number.isNaN(v) ? 'n/a' : v.toFixed(digits));
 const fmtInt = (v) => (v === null || v === undefined ? 'n/a' : v.toLocaleString('en-US'));

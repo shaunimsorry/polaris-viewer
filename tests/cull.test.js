@@ -207,8 +207,44 @@ const cases = [
   },
 ];
 
+/**
+ * Compute stages keep to 8 storage buffers (the default limit): every compute pipeline layout the core makes is counted, from the descriptors of its bind group
+ * layouts. The cull's flag pass and the occlusion and outline passes that share the scene's cull layout have exactly 8, which is why the canonical table and the
+ * index stream are not in that layout: the index pass and the table kernel have layouts of their own.
+ */
+const layoutBudget = {
+  name: 'cull: every compute pipeline of the core binds at most 8 storage buffers per stage, the table kernel and the index pass included',
+  break: 'reuse-layout-over-budget',
+  rule: async (ctx) => {
+    const dev = (await ctx.gpu()).device;
+    const described = new WeakMap(); // bind group layout -> its descriptor
+    const pipelines = []; // [labels of the layouts, storage buffers of the compute stage]
+    const makeLayout = dev.createBindGroupLayout.bind(dev);
+    const makePipeline = dev.createPipelineLayout.bind(dev);
+    dev.createBindGroupLayout = (desc) => { const l = makeLayout(desc); described.set(l, desc); return l; };
+    dev.createPipelineLayout = (desc) => {
+      const groups = desc.bindGroupLayouts.map((l) => described.get(l));
+      const storage = groups.flatMap((g) => (g ? g.entries : [])).filter((e) => e.buffer && e.buffer.type !== 'uniform' && (e.visibility & GPUShaderStage.COMPUTE) !== 0).length;
+      pipelines.push({ labels: groups.map((g) => (g && g.label) || '?').join(' + '), storage });
+      return makePipeline(desc);
+    };
+    let env = null;
+    try {
+      env = await makeFrame(ctx, { occlusion: true });
+      await openBytes(env.frame, planeOfBoxes(8, 4, true));
+    } finally {
+      delete dev.createBindGroupLayout;
+      delete dev.createPipelineLayout;
+      if (env) env.done();
+    }
+    const names = pipelines.map((p) => p.labels).join(' | ');
+    for (const needle of ['index expand', 'index args', 'canonical 1', 'cull flag (occlusion)', 'cull compact', 'bounds 0']) ctx.assert(names.includes(needle), `the layouts counted include "${needle}" (${names})`);
+    for (const p of pipelines) ctx.assert(p.storage <= 8, `a compute pipeline of ${p.labels} binds ${p.storage} storage buffers (at most 8)`);
+  },
+};
+
 export const tests = [true, false].flatMap((occlusion) => cases.map((t) => ({
   ...t,
   name: `${t.name} [occlusion ${occlusion ? 'on' : 'off'}]`,
   rule: (ctx) => t.rule(ctx, occlusion),
-})));
+}))).concat([layoutBudget]);

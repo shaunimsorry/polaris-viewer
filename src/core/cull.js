@@ -24,6 +24,14 @@
 // its own lists and arguments (`lists`, `args` and `lists2`, `args2`); the draws never use a
 // first instance, so no optional device feature is needed.
 //
+// Vertex reuse (option `indexed`, off by default; team/notes/vertex-reuse-design.md): after each phase's compact an index pass of its own
+// (timed `index`, `index2`) lays the indices of the listed work items end to end in the scene's index stream (work item * 384 + the
+// cluster's canonical slot, from the table built at load), and writes the indexed draw arguments. `draws(phase).index` is
+// `{ buffer, args, offset(bucket) }` when a renderer may draw indexed (`setIndexBuffer(buffer, 'uint32')`,
+// `drawIndexedIndirect(args, offset(b))`), else null and it draws as before. The stream is one buffer per scene, shared by every Culler
+// of the scene; each index pass makes its Culler the stream's last writer, and only the last writer's `draws().index` is not null:
+// a Culler's draws are encoded before the next Culler's cull (shadow cascades: cull and draw one map, then the next).
+//
 //   const culler = new Culler(device, shaders, { occlusion: true });
 //   await culler.init(scene, frameLayout);
 //   culler.configure(scene.numWork);
@@ -43,6 +51,9 @@ export const MAX_DISPATCH = 65535;
 const NO_OPTIONS = Object.freeze({});
 
 export const BUCKETS = ['cull back, ccw front', 'cull back, cw front (mirrored)', 'no culling (double sided)'];
+
+const INDEXED_ARGS_BYTES = 5 * 4; // one drawIndexedIndirect record
+const INDEXED_PHASE_BYTES = BUCKETS.length * INDEXED_ARGS_BYTES;
 
 export class Culler {
   /**
@@ -71,6 +82,10 @@ export class Culler {
     this.frameIndex = 0;
     this.lastPoll = -Infinity; // time of the last counter request (performance.now)
     this.buf = null;
+    this.ixBuf = null; // the index pass's own buffers (indexed args, dispatch size, per-phase info), made on the first indexed frame and kept through `configure`
+    this._ixGroups = [null, null]; // bind groups of the index pass per phase, keyed on the buffers they hold
+    this._ixReady = [false, false]; // per phase: this frame's index pass (or its clearing) wrote the indexed args
+    this._ixScene = null; // the scene whose stream the last index pass wrote
     this.stats = { inFrustum: 0, drawn: 0, phase1: 0, phase2: 0, visible: 0, total: 0 };
     this._pending = false;
     this._staging = null;
@@ -84,6 +99,15 @@ export class Culler {
       scan: dev.createBindGroupLayout({ label: 'cull scan', entries: [rw(1), rw(2), rw(4)] }),
       compact: dev.createBindGroupLayout({ label: 'cull compact', entries: [rw(0), rw(2), rw(3)] }),
     };
+    // The index pass: a layout of its own for each of its two kernels (`indexArgs` writes the indirect dispatch's buffer, `expand` reads the
+    // indexed args and never holds that buffer: a buffer used as an indirect dispatch must not be writable storage in the same dispatch).
+    // Four and five storage buffers; the cull layout of the scene is not used.
+    const ro = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } });
+    const uniform = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } });
+    this.ixLayouts = {
+      indexArgs: dev.createBindGroupLayout({ label: 'index args', entries: [ro(10), ro(11), rw(12), rw(13), uniform(14)] }),
+      expand: dev.createBindGroupLayout({ label: 'index expand', entries: [ro(15), ro(16), ro(17), ro(18), rw(19), uniform(14)] }),
+    };
     const code = composeShader(this.shaders.scene, ['types'], { extra: this.shaders.cull });
     const module = dev.createShaderModule({ label: 'cull', code });
     const make = (entry) => dev.createComputePipelineAsync({
@@ -91,8 +115,13 @@ export class Culler {
       layout: dev.createPipelineLayout({ bindGroupLayouts: [scene.cullLayout, frameLayout, this.layouts[entry]] }),
       compute: { module, entryPoint: entry },
     });
-    const [flag, scan, compact] = await Promise.all([make('flag'), make('scan'), make('compact')]);
-    this.pipelines = { flag, scan, compact };
+    const makeIndex = (entry) => dev.createComputePipelineAsync({
+      label: `cull ${entry}`,
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.ixLayouts[entry]] }),
+      compute: { module, entryPoint: entry },
+    });
+    const [flag, scan, compact, indexArgs, expand] = await Promise.all([make('flag'), make('scan'), make('compact'), makeIndex('indexArgs'), makeIndex('expand')]);
+    this.pipelines = { flag, scan, compact, indexArgs, expand };
     if (this.occ) await this.occ.init(scene, frameLayout);
   }
 
@@ -167,6 +196,9 @@ export class Culler {
       dev.queue.submit([enc.finish()]);
       keep.destroy();
     }
+    this._ixGroups = [null, null]; // they hold the lists and arguments just replaced
+    this._ixReady = [false, false];
+    this._ixScene = null;
     this.lastPoll = -Infinity;
     this.stats = { inFrustum: 0, drawn: 0, phase1: 0, phase2: 0, visible: 0, total: numWork };
     this.version++;
@@ -206,15 +238,19 @@ export class Culler {
    */
   encode(enc, ctx) {
     enc.clearBuffer(this.buf.stats);
-    if (this.numWork === 0) { enc.clearBuffer(this.buf.args); return; }
+    this._ixReady = [false, false];
+    if (this.numWork === 0) { enc.clearBuffer(this.buf.args); this._clearIndexArgs(enc, 0, 2); return; } // no work: both phases' records go
     this._phase(enc, ctx, this.pipelines.flag, this.groups, 'cull');
+    if (!isBroken('reuse-one-phase-missing')) this._indexPass(enc, ctx, 0, this.buf.args, this.buf.lists, 'index'); // planted break: the one-phase path has no index pass
   }
 
   /** Phase 1 (occlusion): the work items that were visible in the last frame. Record before the first draw. */
   encodeFirst(enc, ctx) {
     enc.clearBuffer(this.buf.stats);
+    this._ixReady = [false, false];
     this.occ.beginFrame(enc, this.buf, this.listCap);
     this._phase(enc, ctx, this.occ.pipelines.first, { ...this.groups, flag: this._occGroupFor() }, 'cull');
+    this._indexPass(enc, ctx, 0, this.buf.args, this.buf.lists, 'index');
   }
 
   /** The depth pyramid, from the depth the first draw wrote. */
@@ -224,8 +260,77 @@ export class Culler {
 
   /** Phase 2 (occlusion): every work item against the pyramid; the lists hold the ones that were not drawn in phase 1. */
   encodeSecond(enc, ctx) {
-    if (isBroken('occlusion-phase2-skipped')) { enc.clearBuffer(this.buf.args2); return; }
+    this._ixReady[1] = false;
+    if (isBroken('occlusion-phase2-skipped')) { enc.clearBuffer(this.buf.args2); this._clearIndexArgs(enc, 1, 2); return; }
     this._phase(enc, ctx, this.occ.pipelines.second, { ...this.groups2, flag: this._occGroupFor() }, 'cull2');
+    this._indexPass(enc, ctx, 1, this.buf.args2, this.buf.lists2, 'index2');
+  }
+
+  /** Clear the indexed arguments of the phases [from, to) (0 is phase 1): every path that clears `args` clears these too, or last frame's records would draw over this frame's stream. */
+  _clearIndexArgs(enc, from, to) {
+    if (!this.ixBuf || isBroken('reuse-args-stale')) return; // planted break: they keep what the last indexed frame wrote
+    enc.clearBuffer(this.ixBuf.iargs, from * INDEXED_PHASE_BYTES, (to - from) * INDEXED_PHASE_BYTES);
+  }
+
+  /**
+   * The index pass of `phase` (0, or 1 after the second cull): when the option `indexed` is on and the scene has a table and room for a stream,
+   * the phase's indexed draw arguments and its part of the stream, and this Culler becomes the stream's last writer.
+   * @param {GPUBuffer} args the phase's cull arguments, `lists` its lists
+   */
+  _indexPass(enc, { scene, timing = null }, phase, args, lists, name) {
+    const r = this.options.indexed ? scene.indexStream() : null;
+    if (!r) return;
+    const dev = this.device;
+    const L = this.ixLayouts;
+    if (!this.ixBuf) {
+      const S = GPUBufferUsage.STORAGE;
+      this.ixBuf = {
+        iargs: dev.createBuffer({ label: 'cull indexed args', size: 2 * INDEXED_PHASE_BYTES + 8, usage: S | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }),
+        dispatch: dev.createBuffer({ label: 'cull index dispatch', size: 16, usage: S | GPUBufferUsage.INDIRECT }),
+        info: [0, 1].map((p) => dev.createBuffer({ label: `cull index info ${p + 1}`, size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })),
+        infoKey: ['', ''],
+      };
+    }
+    const ix = this.ixBuf;
+    // phase, list capacity, dispatch width and the planted-break bits of cull.wgsl (written when they change)
+    const bits = (isBroken('reuse-stream-unpacked') ? 1 : 0) | (isBroken('reuse-phase2-overwrites') ? 2 : 0) | (isBroken('reuse-expand-dispatch-1d') ? 4 : 0);
+    const infoKey = `${this.listCap}:${this.dispatchWidth}:${bits}`;
+    if (ix.infoKey[phase] !== infoKey) {
+      dev.queue.writeBuffer(ix.info[phase], 0, new Uint32Array([phase, this.listCap, (this.dispatchWidth & 0xffff) | (bits << 16), 0]));
+      ix.infoKey[phase] = infoKey;
+    }
+    // bind groups: keyed on every buffer they hold (the lists and arguments change with `configure`, the table and stream with the scene)
+    const held = [scene.tables.work.buffer, r.canon, r.stream, lists, args, this.buf.args];
+    let g = this._ixGroups[phase];
+    if (!g || g.held.some((b, i) => b !== held[i])) {
+      const e = (entries) => entries.map(([binding, buffer]) => ({ binding, resource: { buffer } }));
+      g = {
+        held,
+        args: dev.createBindGroup({ layout: L.indexArgs, entries: e([[10, args], [11, this.buf.args], [12, ix.iargs], [13, ix.dispatch], [14, ix.info[phase]]]) }),
+        expand: dev.createBindGroup({ layout: L.expand, entries: e([[15, held[0]], [16, r.canon], [17, lists], [18, ix.iargs], [19, r.stream], [14, ix.info[phase]]]) }),
+      };
+      this._ixGroups[phase] = g;
+    }
+    const writes = timing && this._timing(timing).writes(name, 'both');
+    const pass = enc.beginComputePass({ label: `cull ${name}`, ...(writes ? { timestampWrites: writes } : {}) });
+    pass.setPipeline(this.pipelines.indexArgs);
+    pass.setBindGroup(0, g.args);
+    pass.dispatchWorkgroups(1);
+    pass.setPipeline(this.pipelines.expand);
+    pass.setBindGroup(0, g.expand);
+    pass.dispatchWorkgroupsIndirect(ix.dispatch, 0);
+    pass.end();
+    r.writer = this;
+    this._ixScene = scene;
+    this._ixReady[phase] = true;
+  }
+
+  /** What a renderer needs to draw `phase` (0 or 1) indexed, or null (no pass this frame, another Culler wrote the stream last, no stream). */
+  _indexDraw(phase) {
+    const r = this._ixScene && this._ixScene.reuse;
+    if (!r || !r.stream || !this._ixReady[phase] || !this.ixBuf) return null;
+    if (r.writer !== this && !isBroken('reuse-stream-stamp-ignored')) return null; // planted break: whoever wrote last, the draw is taken to be this Culler's
+    return { buffer: r.stream, args: this.ixBuf.iargs, offset: (bucket) => (phase * BUCKETS.length + bucket) * INDEXED_ARGS_BYTES };
   }
 
   _occGroupFor() {
@@ -259,10 +364,35 @@ export class Culler {
   /** Bind group entries for a renderer: the lists buffer and, for bucket b, the first list entry. */
   bucketBase(bucket) { return bucket * this.listCap; }
 
-  /** What a renderer draws for a phase (1: the only one without occlusion, or the first; 2: the second): lists, arguments, list capacity. */
+  /**
+   * What a renderer draws for a phase (1: the only one without occlusion, or the first; 2: the second): lists, arguments, list capacity, and
+   * `index`: null (draw with `args`, non-indexed, as before) or, with the option `indexed`, `{ buffer, args, offset(bucket) }` to draw indexed.
+   */
   draws(phase) {
-    if (phase === 2) return { lists: this.buf.lists2, args: this.buf.args2, listCap: this.listCap };
-    return { lists: this.buf.lists, args: this.buf.args, listCap: this.listCap };
+    if (phase === 2) return { lists: this.buf.lists2, args: this.buf.args2, listCap: this.listCap, index: this._indexDraw(1) };
+    return { lists: this.buf.lists, args: this.buf.args, listCap: this.listCap, index: this._indexDraw(0) };
+  }
+
+  /**
+   * The indexed draw arguments and the index stream as arrays (waits for the GPU), for tests: `args` holds 5 words per (phase, bucket), `stream` the
+   * scene's whole stream; null before an index pass has run.
+   * @returns {Promise<{ args: Uint32Array, stream: Uint32Array } | null>}
+   */
+  async readIndex() {
+    const r = this._ixScene && this._ixScene.reuse;
+    if (!r || !r.stream || !this.ixBuf) return null;
+    const dev = this.device;
+    const argBytes = 2 * INDEXED_PHASE_BYTES;
+    const staging = dev.createBuffer({ size: argBytes + r.stream.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const enc = dev.createCommandEncoder();
+    enc.copyBufferToBuffer(this.ixBuf.iargs, 0, staging, 0, argBytes);
+    enc.copyBufferToBuffer(r.stream, 0, staging, argBytes, r.stream.size);
+    dev.queue.submit([enc.finish()]);
+    await staging.mapAsync(GPUMapMode.READ);
+    const all = new Uint32Array(staging.getMappedRange().slice(0));
+    staging.unmap();
+    staging.destroy();
+    return { args: all.slice(0, argBytes / 4), stream: all.slice(argBytes / 4) };
   }
 
   /**
@@ -343,6 +473,7 @@ export class Culler {
   }
 
   dispose() {
+    if (this.ixBuf) { this.ixBuf.iargs.destroy(); this.ixBuf.dispatch.destroy(); for (const b of this.ixBuf.info) b.destroy(); this.ixBuf = null; }
     if (this.buf) for (const b of Object.values(this.buf)) b.destroy();
     if (this._staging) this._staging.destroy();
     if (this.occ) this.occ.dispose();

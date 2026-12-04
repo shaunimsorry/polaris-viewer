@@ -36,10 +36,11 @@ import { SlotTable } from './tables.js';
 import { buildGraph, coreBox, totals } from './scenegraph.js';
 import { fileCameras } from './camera.js';
 import { readAccessor, readAccessorFloat } from './gltf.js';
-import { ClusterBounds, CLUSTER_TRIANGLES, clusterCount } from './clusters.js';
+import { ClusterBounds, CLUSTER_TRIANGLES, CLUSTER_SLOTS, CANON_ROW_BYTES, clusterCount } from './clusters.js';
 export { section, poolSection, composeShader } from './shadertext.js';
 import { binBytes, binReady, binDone } from './binstream.js';
 import { isBroken } from './testhooks.js';
+import { checkStorageBuffer, storageBufferLimit } from './limits.js';
 
 // TEST_* bits are for planted breaks only (tests/attrs.test.js): src/core/scene.js sets them under the test harness and
 // never otherwise, and worldNormal in scene.wgsl reads them. They sit at the top of the word, away from the flags above.
@@ -48,6 +49,8 @@ export const STRIDES = { nodes: 64, prims: 32, items: 16, materials: 64, cluster
 const TABLE_BINDING = { nodes: 4, prims: 5, items: 6, materials: 7, clusters: 8, work: 9 };
 const SLICE = 64 * 1024 * 1024;
 const STREAM_SLICE = 32 * 1024 * 1024; // a BIN that is still being read goes up in pieces, each as soon as it is in
+const STREAM_ENTRY_BYTES = CLUSTER_SLOTS * 4; // the index stream (vertex reuse) holds 384 u32 indices per work item
+const MAX_INDEXED_WORK = Math.floor(0xffffffff / CLUSTER_SLOTS); // the largest index, numWork * 384 - 1, must stay below 0xffffffff (the restart value)
 const NO_ATTR = 0xffffffff;
 const MAX_ATTRS = 255; // `fmt` bits 8..15
 const FMT_TEST_TIGHT = 0x80000000; // test-only bit of `fmt` (FMT_TEST_TIGHT_FAST in scene.wgsl): set by a planted break, never in production
@@ -137,6 +140,9 @@ export class SharedResources {
     this.pages = Math.max(1, Math.min(opts.maxPages || 4, vertexStorage - 7));
     this.pageBytes = opts.pageBytes;
     this.shaders = opts.shaders;
+    // The canonical table (vertex reuse) is built at load only when asked for (`sceneOptions.canonTable: true`): by default a load makes no table and no
+    // stream, costs no memory or time for them, and the Cullers draw non-indexed. Planted break: the table is built by default.
+    this.canonTable = opts.canonTable === true || isBroken('reuse-table-default-on');
     this.dummy = device.createBuffer({ label: 'pool dummy', size: 16, usage: GPUBufferUsage.STORAGE });
     this.bounds = new ClusterBounds(device, opts.shaders);
     this.owner = null;
@@ -147,9 +153,11 @@ export class SharedResources {
     /** Group 0 of render pipelines. */
     this.renderLayout = device.createBindGroupLayout({ label: 'scene (render)', entries: renderEntries });
     /** Group 0 of the cull passes: work, clusters, items, nodes, materials at bindings 0..4. */
+    // (a compute stage keeps to 8 storage buffers: this layout's 5 and the 3 of a flag pass's own group. The canonical table and the index
+    // stream are not here: the index pass has a layout of its own, in cull.js. Planted break: the table is a sixth entry, as the design first had it.)
     this.cullLayout = device.createBindGroupLayout({
       label: 'scene (cull)',
-      entries: [0, 1, 2, 3, 4].map((b) => ro(b, GPUShaderStage.COMPUTE)),
+      entries: [0, 1, 2, 3, 4, ...(isBroken('reuse-layout-over-budget') ? [5] : [])].map((b) => ro(b, GPUShaderStage.COMPUTE)),
     });
   }
 
@@ -212,6 +220,13 @@ export class Scene {
     this.info = null;
     this.nodeSlot = null;
     this.primSlots = [];
+    /**
+     * Vertex reuse: `canon` is the canonical slot table (768 bytes per cluster slot, built at load), `stream` the index stream (1,536 bytes per
+     * work item, made on the first indexed frame; one for the scene, written by every indexed Culler in turn), `writer` the Culler whose index
+     * pass wrote it last (a Culler's `draws().index` is null when the writer is another). Null: no table (turned off, or it did not fit), the scene
+     * is drawn non-indexed.
+     */
+    this.reuse = null;
     this._groups = { key: '', render: null, cull: null };
   }
 
@@ -221,7 +236,19 @@ export class Scene {
       for (const t of Object.values(this.tables)) t.dispose();
       this.pool.dispose();
     }
+    const kept = isBroken('reuse-table-kept') ? this.reuse : null; // planted break: the table (and the stream) of the file that was open stays
+    if (!kept) this._disposeReuse();
     this._createStorage();
+    if (kept) this.reuse = kept;
+  }
+
+  /** Free the canonical table and the index stream. */
+  _disposeReuse() {
+    const r = this.reuse;
+    if (!r) return;
+    r.canon.destroy();
+    if (r.stream) r.stream.destroy();
+    this.reuse = null;
   }
 
   /** Compile what loading needs (the bounds pipeline). Call once before `load`. */
@@ -252,7 +279,7 @@ export class Scene {
       cull: this.device.createBindGroup({
         label: 'scene (cull)',
         layout: this.cullLayout,
-        entries: ['work', 'clusters', 'items', 'nodes', 'materials'].map((name, i) => ({ binding: i, resource: buf(t[name].buffer) })),
+        entries: ['work', 'clusters', 'items', 'nodes', 'materials', ...(isBroken('reuse-layout-over-budget') ? ['work'] : [])].map((name, i) => ({ binding: i, resource: buf(t[name].buffer) })),
       }),
     };
     return this._groups;
@@ -533,7 +560,10 @@ export class Scene {
       }
     });
     this.flush();
-    if (nClusters) await this.bounds.run(this, cl0, nClusters);
+    if (nClusters) {
+      this._planReuse(cl0 + nClusters, nWork);
+      await this.bounds.run(this, cl0, nClusters, this.reuse ? this.reuse.canon : null); // the boxes and the canonical table, one submit
+    }
     mark('clusters', t0);
 
     const box = coreBox(model, graph);
@@ -559,6 +589,73 @@ export class Scene {
       totals: tot,
     };
     return this.info;
+  }
+
+  /**
+   * Vertex reuse: make the canonical table for cluster slots [0, `slots`) when the table and the index stream of `numWork` work items both fit a
+   * storage binding and the largest index stays below the restart value. When they do not, there is no table (`reuse` stays null) and the scene is
+   * drawn non-indexed: this never throws. A table that is already there (an earlier load into this scene) is replaced.
+   */
+  _planReuse(slots, numWork) {
+    this._disposeReuse();
+    if (this.shared.canonTable !== true && !isBroken('reuse-table-option-ignored')) return; // planted break: the option to build no table is not read
+    const canonBytes = slots * CANON_ROW_BYTES;
+    const streamBytes = numWork * STREAM_ENTRY_BYTES;
+    if (isBroken('reuse-guard-throws')) { // planted break: a table or stream that does not fit fails the load
+      checkStorageBuffer(this.device, canonBytes, `the canonical slot table (${slots} clusters)`);
+      checkStorageBuffer(this.device, streamBytes, `the index stream (${numWork} work items)`);
+    }
+    const limit = storageBufferLimit(this.device);
+    if (canonBytes > limit || streamBytes > limit || numWork > MAX_INDEXED_WORK) return;
+    this.reuse = {
+      canon: this.device.createBuffer({ label: 'canonical slot table', size: Math.max(16, canonBytes), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }),
+      slots,
+      stream: null,
+      writer: null,
+    };
+  }
+
+  /**
+   * An edit that adds clusters (draw-design section 5.3): `count` cluster records from slot `first` are in the table (flushed). Their boxes and their rows of the
+   * canonical table are computed, the table growing first when it does not reach them. Waits for the GPU.
+   */
+  async addClusters(first, count) {
+    const end = first + count;
+    const r = this.reuse;
+    if (r && end > r.slots) {
+      const bytes = end * CANON_ROW_BYTES;
+      if (bytes > storageBufferLimit(this.device)) this._disposeReuse(); // no longer fits: the scene is drawn non-indexed from here
+      else {
+        const grown = this.device.createBuffer({ label: 'canonical slot table', size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        const enc = this.device.createCommandEncoder();
+        enc.copyBufferToBuffer(r.canon, 0, grown, 0, r.slots * CANON_ROW_BYTES);
+        this.device.queue.submit([enc.finish()]);
+        r.canon.destroy();
+        r.canon = grown;
+        r.slots = end;
+      }
+    }
+    const table = this.reuse && !isBroken('reuse-edit-no-table') ? this.reuse.canon : null; // planted break: the new clusters get no row
+    await this.bounds.run(this, first, count, table);
+  }
+
+  /**
+   * The canonical table and the index stream, for a Culler's index pass: `{ canon, stream }`, or null when this scene is drawn non-indexed (no table, no
+   * work, or the stream does not fit). The stream is made on the first call (and again, bigger, when the work grew), so a scene that is never drawn
+   * indexed holds none.
+   */
+  indexStream() {
+    const r = this.reuse;
+    const numWork = this.numWork;
+    if (!r || numWork === 0) return null;
+    const bytes = numWork * STREAM_ENTRY_BYTES;
+    if (numWork > MAX_INDEXED_WORK || bytes > storageBufferLimit(this.device)) return null;
+    if (!r.stream || r.stream.size < bytes) {
+      if (r.stream) r.stream.destroy();
+      r.stream = this.device.createBuffer({ label: 'index stream', size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC });
+      r.writer = null;
+    }
+    return r;
   }
 
   /** Decide how one primitive reaches the GPU: read in place from the BIN, or converted on the CPU. */
@@ -657,6 +754,7 @@ export class Scene {
   disposeStorage() {
     for (const t of Object.values(this.tables)) t.dispose();
     this.pool.dispose();
+    if (!isBroken('reuse-table-kept')) this._disposeReuse(); // planted break: the table of a scene that is gone stays (see also `reset`)
   }
 
   dispose() {

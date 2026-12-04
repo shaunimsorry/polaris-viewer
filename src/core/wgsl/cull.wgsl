@@ -194,3 +194,76 @@ fn compact(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li
   let b = f - 1u;
   lists[b * frame.info.z + bases[wgl * 4u + b] + rank] = w;
 }
+
+// ---- The index pass (vertex reuse, team/notes/vertex-reuse-design.md section 2.2) ----
+// After each phase's `compact`, `indexArgs` (one thread) turns the phase's cull arguments into indexed draw arguments and an indirect
+// dispatch size, and `expand` (indirect dispatch, 96 threads per listed work item, 4 slots each) lays the indices of the listed work items
+// end to end in the stream: index = work item * 384 + canonical slot. The buckets are packed one after the other, phase 2 after all of
+// phase 1 (the two phases list different work items, so the stream never needs more than one entry per work item, and the ranges of phase 1
+// stay valid while phase 2 is written). The pass has a bind group layout of its own (group 0; `indexArgs` four storage buffers, `expand` five):
+// the scene's cull layout is not used, so its eight storage buffers are not exceeded. The binding numbers 10 and up are not the cull's.
+// The vertex stage of an indexed draw needs no list: the work item is in the index (`DRAW_SLOTS` in scene.wgsl).
+@group(0) @binding(10) var<storage, read> ixArgsNow: array<u32>;     // the phase's drawIndirect arguments, 4 words per bucket (the `args` of the cull)
+@group(0) @binding(11) var<storage, read> ixArgsFirst: array<u32>;   // phase 1's, where phase 2 starts (the same buffer as ixArgsNow in phase 1)
+@group(0) @binding(12) var<storage, read_write> ixArgsOut: array<u32>; // drawIndexedIndirect arguments, 5 words per (phase, bucket)
+@group(0) @binding(13) var<storage, read_write> ixDispatch: array<u32>; // the indirect dispatch of `expand`
+@group(0) @binding(14) var<uniform> ixInfo: vec4u;                    // x: phase (0 or 1), y: list capacity, z: dispatch width (bits 0..15), planted-break bits (16..)
+@group(0) @binding(15) var<storage, read> ixWork: array<vec2u>;
+@group(0) @binding(16) var<storage, read> ixCanon: array<vec2u>;      // the canonical table: 96 per cluster, slots 4j..4j+3
+@group(0) @binding(17) var<storage, read> ixLists: array<u32>;
+@group(0) @binding(18) var<storage, read> ixArgsIn: array<u32>;       // ixArgsOut, read by `expand`
+@group(0) @binding(19) var<storage, read_write> ixStream: array<vec4u>;
+
+const IX_SLOTS: u32 = 3u * CLUSTER_TRIS;
+const IX_PER_ENTRY: u32 = IX_SLOTS / 4u;
+
+// Planted-break bits of ixInfo.z (from bit 16): 0 the buckets are not packed (each starts at bucket * list capacity),
+// 1 phase 2 starts at the beginning of the stream, 2 `expand` reads its 2D dispatch as 1D.
+@compute @workgroup_size(1)
+fn indexArgs() {
+  let phase = ixInfo.x;
+  let bits = ixInfo.z >> 16u;
+  let width = max(ixInfo.z & 0xffffu, 1u);
+  var run = 0u;
+  if (phase == 1u && (bits & 2u) == 0u) { run = ixArgsFirst[1] + ixArgsFirst[5] + ixArgsFirst[9]; }
+  var total = 0u;
+  for (var b = 0u; b < 3u; b++) {
+    let n = ixArgsNow[b * 4u + 1u];
+    let o = (phase * 3u + b) * 5u;
+    ixArgsOut[o] = n * IX_SLOTS;
+    ixArgsOut[o + 1u] = 1u;
+    ixArgsOut[o + 2u] = select(run, b * ixInfo.y, (bits & 1u) != 0u) * IX_SLOTS;
+    ixArgsOut[o + 3u] = 0u;
+    ixArgsOut[o + 4u] = 0u;
+    run += n;
+    total += n;
+  }
+  let groups = (total * IX_PER_ENTRY + 63u) / 64u;
+  ixDispatch[0] = min(groups, width);
+  ixDispatch[1] = max(1u, (groups + width - 1u) / width);
+  ixDispatch[2] = 1u;
+}
+
+@compute @workgroup_size(64)
+fn expand(@builtin(global_invocation_id) gid: vec3u) {
+  let phase = ixInfo.x;
+  let bits = ixInfo.z >> 16u;
+  let width = max(ixInfo.z & 0xffffu, 1u);
+  var t = gid.x + gid.y * width * 64u;
+  if ((bits & 4u) != 0u) { t = gid.x; }
+  let o = phase * 15u;
+  let n0 = ixArgsIn[o] / IX_SLOTS;
+  let n1 = ixArgsIn[o + 5u] / IX_SLOTS;
+  let n2 = ixArgsIn[o + 10u] / IX_SLOTS;
+  let k = t / IX_PER_ENTRY;       // the entry: the k-th listed work item of the phase, over its three buckets
+  if (k >= n0 + n1 + n2) { return; }
+  let j = t % IX_PER_ENTRY;       // which four slots of its 384
+  var b = 0u;
+  var i = k;                      // the entry's place in its bucket's list
+  if (k >= n0 + n1) { b = 2u; i = k - n0 - n1; } else if (k >= n0) { b = 1u; i = k - n0; }
+  let w = ixLists[b * ixInfo.y + i];
+  let cw = ixCanon[ixWork[w].x * IX_PER_ENTRY + j];
+  let base = w * IX_SLOTS;
+  let at = ixArgsIn[o + b * 5u + 2u] / IX_SLOTS + i;
+  ixStream[at * IX_PER_ENTRY + j] = vec4u(base + (cw.x & 0xffffu), base + (cw.x >> 16u), base + (cw.y & 0xffffu), base + (cw.y >> 16u));
+}

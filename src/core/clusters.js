@@ -16,15 +16,20 @@
 // 128 consecutive triangles of its index range, in file order, with no index rewriting. A
 // cluster record holds the first index number, the triangle count, the primitive, and a local
 // box that one GPU pass computes after upload. A work item is (cluster, item): an item draws
-// all clusters of its primitive.
+// all clusters of its primitive. The same submit also builds the canonical slot table of the clusters
+// (vertex reuse: src/core/wgsl/bounds.wgsl, `canonical`), which the Culler's index pass reads.
 //
 //   clusterCount(triangles)   how many clusters a primitive of that size has
-//   ClusterBounds             the bounds pass: pipeline plus run(scene, firstCluster, count)
+//   ClusterBounds             the bounds pass: pipelines plus run(scene, firstCluster, count, canonBuffer)
 
 import { composeShader } from './shadertext.js';
 import { isBroken } from './testhooks.js';
 
 export const CLUSTER_TRIANGLES = 128;
+/** Vertex slots of a cluster's draw, and the bytes of its row of the canonical table (two u16 to a word). */
+export const CLUSTER_SLOTS = 3 * CLUSTER_TRIANGLES;
+export const CANON_ROW_BYTES = CLUSTER_SLOTS * 2;
+const MAX_DISPATCH = 65535;
 
 /** Clusters of a primitive with `triangles` triangles (the last one may be partly filled). */
 export function clusterCount(triangles) {
@@ -38,8 +43,10 @@ export class ClusterBounds {
     this.device = device;
     this.shaders = shaders;
     this.pipeline = null;
+    this.canonPipeline = null;
     this.layouts = null;
     this.pages = 0;
+    this.dispatchWidth = MAX_DISPATCH; // workgroups per row of the table kernel's 2D dispatch (tests make it small)
   }
 
   /** Create the pipeline for a pool of `pages` pages. Call before the first run (it compiles the shader). */
@@ -57,23 +64,48 @@ export class ClusterBounds {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
       ],
     });
+    // the table kernel's group 1: the clusters (read for first index, triangles and primitive), the range, and the table it writes
+    const l1c = dev.createBindGroupLayout({
+      label: 'canonical 1',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
     const code = composeShader(this.shaders.scene, ['types', 'pool', 'pull'], { pages, extra: this.shaders.bounds });
     const module = dev.createShaderModule({ label: 'cluster bounds', code });
-    this.pipeline = await dev.createComputePipelineAsync({
-      label: 'cluster bounds',
-      layout: dev.createPipelineLayout({ bindGroupLayouts: [l0, l1] }),
-      compute: { module, entryPoint: 'bounds' },
-    });
-    this.layouts = [l0, l1];
+    [this.pipeline, this.canonPipeline] = await Promise.all([
+      dev.createComputePipelineAsync({
+        label: 'cluster bounds',
+        layout: dev.createPipelineLayout({ bindGroupLayouts: [l0, l1] }),
+        compute: { module, entryPoint: 'bounds' },
+      }),
+      dev.createComputePipelineAsync({
+        label: 'cluster canonical slots',
+        layout: dev.createPipelineLayout({ bindGroupLayouts: [l0, l1c] }),
+        compute: { module, entryPoint: 'canonical' },
+      }),
+    ]);
+    this.layouts = [l0, l1, l1c];
     this.pages = pages;
   }
 
-  /** Compute the boxes of clusters [first, first + count) and wait for the GPU. */
-  async run(scene, first, count) {
+  /**
+   * Compute the boxes of clusters [first, first + count) and wait for the GPU. With `canon` (the canonical table: 768 bytes per cluster
+   * slot, room for at least `first + count` slots) the rows of those clusters are built in the same submit.
+   */
+  async run(scene, first, count, canon = null) {
     if (this.pipeline === null) throw new Error('ClusterBounds.run before init');
     const dev = this.device;
     const range = dev.createBuffer({ label: 'bounds range', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    dev.queue.writeBuffer(range, 0, new Uint32Array([first, count, isBroken('clusters-bounds-short') ? 1 : 0, 0]));
+    // the table kernel's dispatch width, and its planted breaks (bounds.wgsl): the 2D dispatch read as 1D, the last slot kept instead of the first,
+    // the dead slots on a real slot
+    let canonBits = Math.max(1, Math.min(this.dispatchWidth, MAX_DISPATCH));
+    if (isBroken('reuse-canon-dispatch-1d')) canonBits |= 0x10000;
+    if (isBroken('reuse-canon-wrong')) canonBits |= 0x20000;
+    if (isBroken('reuse-dead-slot-drawn')) canonBits |= 0x40000;
+    dev.queue.writeBuffer(range, 0, new Uint32Array([first, count, isBroken('clusters-bounds-short') ? 1 : 0, canonBits]));
     const entries0 = scene.poolBuffers(this.pages).map((buffer, i) => ({ binding: i, resource: { buffer } }));
     entries0.push({ binding: 5, resource: { buffer: scene.tables.prims.buffer } });
     const g0 = dev.createBindGroup({ layout: this.layouts[0], entries: entries0 });
@@ -88,6 +120,16 @@ export class ClusterBounds {
     pass.setBindGroup(1, g1);
     const groups = Math.ceil(count / 64);
     pass.dispatchWorkgroups(Math.min(groups, 65535), Math.ceil(groups / 65535));
+    if (canon) { // one workgroup per cluster
+      const g1c = dev.createBindGroup({
+        layout: this.layouts[2],
+        entries: [{ binding: 0, resource: { buffer: scene.tables.clusters.buffer } }, { binding: 1, resource: { buffer: range } }, { binding: 2, resource: { buffer: canon } }],
+      });
+      pass.setPipeline(this.canonPipeline);
+      pass.setBindGroup(1, g1c);
+      const width = Math.max(1, Math.min(this.dispatchWidth, MAX_DISPATCH));
+      pass.dispatchWorkgroups(Math.min(count, width), Math.ceil(count / width));
+    }
     pass.end();
     dev.queue.submit([enc.finish()]);
     await dev.queue.onSubmittedWorkDone();

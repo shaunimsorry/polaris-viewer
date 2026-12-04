@@ -301,6 +301,13 @@ fn worldNormal(nd: Node, n: vec3f) -> vec3f {
 }
 
 // #section vertex
+/**
+ * Vertex slots of one work item's draw: three per triangle of a full cluster. An indexed draw (vertex reuse, the culler's index stream)
+ * has the index `workIndex * DRAW_SLOTS + canonical slot`: `vi / DRAW_SLOTS` is the work item and `vi % DRAW_SLOTS` the slot
+ * for `clusterVertex`.
+ */
+const DRAW_SLOTS: u32 = 3u * CLUSTER_TRIS;
+
 struct ClusterVertex {
   ok: bool,        // false: the slot is past the cluster's triangles, or the node or item is hidden
   rel: vec3f,      // camera-relative world position
