@@ -32,6 +32,7 @@ import { Probe } from './probe.js';
 import { FlyCam } from './flycam.js';
 import { Camera, DEFAULT_LOOK, FRAME_UNIFORM_BYTES, backgroundColour, depthConvention, packFrame } from './camera.js';
 import { isBroken } from './testhooks.js';
+import { FRAME_STALL_MS, MAX_FRAME_STALL_MS, MAX_FRAMES_IN_FLIGHT } from './limits.js';
 
 /** The passes the timestamp ring times, in this order (`new TimestampRing(device, TIMED_PASSES)`). */
 export const TIMED_PASSES = ['cull', 'draw', 'pyramid0', 'pyramid', 'cull2', 'draw2'];
@@ -46,6 +47,7 @@ export const TIMED_PASSES = ['cull', 'draw', 'pyramid0', 'pyramid', 'cull2', 'dr
  * @param {boolean} [opts.occlusion] two-phase culling against a depth pyramid; true by default
  * @param {object} [opts.timing] timestamp ring (src/platform/gpu.js) over TIMED_PASSES, or null
  * @param {object} [opts.probeTiming] timestamp ring over ['cull', 'draw'] for the ground probe, or null
+ * @param {number} [opts.maxFramesInFlight] frames the loop lets queue on the GPU before a tick is skipped (limits.js by default; tests of other things pass Infinity)
  * @param {() => number} [opts.now] clock in milliseconds (performance.now by default)
  * @param {(text: string) => void} [opts.onNotice] told something the user should see (the ground probe could not be made)
  * @param {object} [opts.mem] byte accounting from src/platform/gpu.js (for stats only)
@@ -78,6 +80,14 @@ export class Frame {
     this.timing = opts.timing || null;
     this.probeTiming = opts.probeTiming || null;
     this.now = opts.now || (() => performance.now());
+    this.maxInFlight = opts.maxFramesInFlight ?? MAX_FRAMES_IN_FLIGHT;
+    this._inFlight = 0; // frames submitted and not yet done on the GPU
+    this._epoch = 0; // bumped when the loop forgets the frames in flight; their late answers then count for nothing
+    this._stalledSince = null; // the clock when the loop first found the GPU at the cap, until a tick gets past it
+    this._lastDoneMs = null; // the clock when a frame (a forgotten one included) last finished
+    this._stallMs = FRAME_STALL_MS; // how long the loop waits at the cap before it forgets the frames; doubles when a forgotten one answers late
+    this.deviceLost = false; // the GPU device is gone: the loop draws nothing more (the page tells the user)
+    this._watchLoss(opts.device && opts.device.lost);
     this.onNotice = opts.onNotice || null;
     this.disposed = false;
     this.mem = opts.mem || null;
@@ -110,6 +120,11 @@ export class Frame {
     this.loadPhases = null;
     this.loading = false; // a load is running: the scheduler draws nothing meanwhile
     this._loadChain = Promise.resolve(); // loads run one after the other
+  }
+
+  /** Learn when the device is lost (its `lost` promise settles); a stand-in without one is never lost. */
+  _watchLoss(lost) {
+    if (lost && typeof lost.then === 'function') lost.then(() => { this.deviceLost = true; }, () => { this.deviceLost = true; });
   }
 
   async init() {
@@ -298,7 +313,17 @@ export class Frame {
     this.culler.afterSubmit();
     if (this.timing) this.timing.collect();
     const release = this.scene.pool.retire();
-    dev.queue.onSubmittedWorkDone().then(release, () => {});
+    const epoch = this._epoch;
+    this._inFlight++;
+    const free = () => {
+      const forgotten = epoch !== this._epoch;
+      this._lastDoneMs = this.now();
+      // a forgotten frame answering means the GPU was slow, not stuck: wait longer next time
+      if (forgotten && !isBroken('frame-stall-ignores-late-answer')) this._stallMs = Math.min(this._stallMs * 2, MAX_FRAME_STALL_MS); // planted break: a late answer changes nothing
+      if (!forgotten || isBroken('frame-stale-answer-frees')) this._inFlight--; // planted break: a forgotten frame's answer frees a slot of the new ones
+    };
+    // a failed wait frees the slot too: the loop must not stall behind a frame that will never be reported
+    dev.queue.onSubmittedWorkDone().then(() => { free(); release(); }, () => { if (!isBroken('frame-inflight-leaks-on-reject')) free(); }); // planted break: a failed wait keeps its slot
     this.frames++;
     this.cpuMs = performance.now() - t0;
     this.cpuAvgMs = this.frames === 1 ? this.cpuMs : this.cpuAvgMs * 0.9 + this.cpuMs * 0.1;
@@ -336,7 +361,10 @@ export class Frame {
   _tick() {
     this.tickId = null;
     if (!this.target || this.loading) return; // a load ends with `invalidate`
+    if (this.deviceLost && !isBroken('frame-lost-spins')) return; // the device is gone: nothing to draw, nothing to ask for (a later input wakes a tick that returns here)
     const now = this.now();
+    if (this._inFlight >= this.maxInFlight && !isBroken('frame-cap-ignored') && this._gpuBehind(now)) return; // planted break: the cap is never applied
+    if (!isBroken('frame-stall-timer-not-reset')) this._stalledSince = null; // planted break: the stall time keeps counting from a skipped tick of long ago
     const dt = this._lastTickMs === null ? 0 : (now - this._lastTickMs) / 1000; // a new run of ticks starts standing still
     this._lastTickMs = now;
     this.stepFly(dt, now);
@@ -350,6 +378,31 @@ export class Frame {
     const held = fc.mode !== 'orbit' && this.intents !== null && this.intents.active();
     if (moved || held || this._flyBusy()) this.wake();
     else if (!isBroken('tick-first-dt-not-zero')) this._lastTickMs = null; // planted break: the next run of ticks starts with the time that passed while idle
+  }
+
+  /**
+   * The GPU already has the most frames the loop allows: this tick draws nothing and reads no input (a key
+   * press waits in the page's input, a probe answer in the fly camera, an ease in its state, none lost), and
+   * the next tick is asked for, so the loop looks again at the next display refresh; a finished frame needs
+   * no wake of its own. Time keeps adding up: `_lastTickMs` stays, so the next tick that draws moves the camera
+   * by the whole wait (up to the fly camera's dt cap), and a run that begins here starts its clock here.
+   * When no frame has finished for `_stallMs` (counted from the last completion, or from the first skipped tick
+   * when none came since), the frames in flight are forgotten and the tick goes on: the picture is late, never
+   * frozen. A forgotten frame that answers late shows the GPU was slow and not stuck, and doubles `_stallMs`
+   * (limits.js), so a slow GPU is given ever longer to drain its queue before it gets another pair of frames.
+   * @returns {boolean} true when the tick is to be skipped
+   */
+  _gpuBehind(now) {
+    if (this._lastTickMs === null && !isBroken('frame-cap-run-loses-time')) this._lastTickMs = now; // planted break: a run that begins at the cap starts its clock at the first tick that draws
+    if (this._stalledSince === null) this._stalledSince = now;
+    const since = this._lastDoneMs === null ? this._stalledSince : Math.max(this._stalledSince, this._lastDoneMs);
+    if (now - since < this._stallMs || isBroken('frame-stall-never-recovers')) { // planted break: the wait is never given up
+      if (!isBroken('frame-skip-no-wake')) this.wake(); // planted break: a skipped tick asks for no next one
+      return true;
+    }
+    this._epoch++;
+    this._inFlight = 0;
+    return false;
   }
 
   // ----------------------------------------------------------- fly camera and ground probe
@@ -471,6 +524,7 @@ export class Frame {
       frames: this.frames,
       cpuMs: this.cpuMs,
       cpuAvgMs: this.cpuAvgMs,
+      inFlight: this._inFlight,
       gpuMs: this.timing ? this.timing.latest : null,
       // phase1 and phase2: drawn before and after the pyramid (phase2 is 0 without occlusion); visible: after the occlusion test
       clusters: { total: this.scene.numWork, inFrustum: cs.inFrustum, drawn: cs.drawn, phase1: cs.phase1, phase2: cs.phase2, visible: cs.visible },

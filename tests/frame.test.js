@@ -16,13 +16,16 @@
 // draws nothing; the loop keeps running while a key is held, while the eye height eases and while a probe
 // is owed, and stops afterwards; the first tick of a run starts standing still; a reload or a dispose with
 // a probe in flight leaves nothing running. And the ground probe's set-up: a failure is told to the user, and
-// a dispose during it leaks nothing.
+// a dispose during it leaks nothing. And the cap on frames in flight: with the GPU behind by the cap a tick
+// draws nothing and reads no input but stays in the loop; a finished (or failed) frame frees its slot; a wait that
+// never ends is given up after a while; a lost device ends the loop.
 
 import { makeFrame, openBytes } from './lib/engine.js';
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh } from './lib/synth.js';
 import { noIntents } from '../src/core/flycam.js';
 import { Probe } from '../src/core/probe.js';
+import { FRAME_STALL_MS, MAX_FRAMES_IN_FLIGHT } from '../src/core/limits.js';
 
 const TICK_MS = 1000 / 60;
 
@@ -51,9 +54,9 @@ function fakeScheduler() {
 }
 
 /** A frame with the ground file open, a fake scheduler and a clock the test turns. */
-async function setup(ctx, { probe = true, width = 64, height = 48 } = {}) {
+async function setup(ctx, { probe = true, width = 64, height = 48, cap = Infinity } = {}) {
   const clock = { t: 5000 };
-  const env = await makeFrame(ctx, { width, height, extra: { now: () => clock.t } });
+  const env = await makeFrame(ctx, { width, height, extra: { now: () => clock.t, ...(cap === null ? {} : { maxFramesInFlight: cap }) } }); // cap null: the default of the product
   const bytes = groundFile();
   await openBytes(env.frame, bytes);
   if (probe) await env.frame.ensureProbe();
@@ -74,6 +77,25 @@ async function setup(ctx, { probe = true, width = 64, height = 48 } = {}) {
   env.keys = (held) => { env.frame.intents = { read: () => ({ ...noIntents(), forward: held.on }), active: () => held.on }; };
   return env;
 }
+
+/**
+ * Put a GPU that is "behind" under the frame: each `onSubmittedWorkDone` the frame asks for stays open until the test
+ * finishes or fails it. `waits` are the open ones, oldest first. `restore()` gives the real queue back.
+ */
+function fakeGpu(env) {
+  const queue = env.device.queue;
+  const gpu = {
+    waits: [],
+    finish(n = 1) { for (let i = 0; i < n; i++) gpu.waits.shift().resolve(); return settle(); },
+    fail(n = 1) { for (let i = 0; i < n; i++) gpu.waits.shift().reject(new Error('device lost')); return settle(); },
+    restore() { delete queue.onSubmittedWorkDone; },
+  };
+  queue.onSubmittedWorkDone = () => new Promise((resolve, reject) => gpu.waits.push({ resolve, reject }));
+  return gpu;
+}
+
+/** Let the promises that were settled run their callbacks. */
+const settle = () => new Promise((r) => setTimeout(r, 0));
 
 /** Wait (in real time, a few milliseconds at a time) until `test()` is true; false after about two seconds. */
 async function until(test) {
@@ -332,6 +354,319 @@ export const tests = [
         Probe.prototype.init = init;
         env.target.destroy();
       }
+    },
+  },
+  {
+    name: 'frame: with the GPU behind by the cap a tick draws nothing and reads no input; once a frame completes the next tick draws; the distance moved over the whole time is speed times time',
+    break: 'frame-cap-ignored',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { probe: false, cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        ctx.eq(MAX_FRAMES_IN_FLIGHT, 2, 'the cap is 2');
+        f.camera.setPose({ eye: [0, 5, 0], yaw: 0, pitch: 0 });
+        f.flycam.setMode('free');
+        let reads = 0;
+        const held = { on: true };
+        f.intents = { read: () => { reads++; return { ...noIntents(), forward: held.on }; }, active: () => held.on };
+        gpu = fakeGpu(env);
+        f.start(env.sched);
+        const z0 = f.camera.eye[2];
+        const t0 = env.clock.t + TICK_MS; // the first tick's time: dt 0 there
+        const frames0 = f.frames;
+        env.tick();
+        env.tick();
+        ctx.eq(f.frames - frames0, 2, 'two ticks, two pictures: the GPU is now behind by 2');
+        ctx.eq(gpu.waits.length, 2, 'both are waiting for the GPU');
+        const framesBehind = f.frames;
+        const readsBehind = reads;
+        const zBehind = f.camera.eye[2];
+        for (let i = 0; i < 4; i++) {
+          ctx.eq(env.tick(), true, `behind, tick ${i + 1}: there is a tick to run (the loop did not stop)`);
+          ctx.eq(f.frames, framesBehind, `behind, tick ${i + 1}: no picture`);
+          ctx.eq(reads, readsBehind, `behind, tick ${i + 1}: the input was not read`);
+          ctx.eq(f.camera.eye[2], zBehind, `behind, tick ${i + 1}: the camera did not move`);
+        }
+        await gpu.finish(1);
+        ctx.eq(env.tick(), true, 'a frame completed: the next tick runs');
+        ctx.eq(f.frames, framesBehind + 1, 'and draws');
+        ctx.eq(reads, readsBehind + 1, 'and reads the input');
+        // on: the GPU finishes one frame for every three ticks; time keeps adding up
+        for (let i = 0; i < 60; i++) {
+          env.tick();
+          if (i % 3 === 2 && gpu.waits.length > 0) await gpu.finish(1);
+        }
+        ctx.assert(f.frames - framesBehind > 10 && f.frames - framesBehind < 40, `about one picture in three ticks: ${f.frames - framesBehind} of 61`);
+        ctx.assert(gpu.waits.length <= MAX_FRAMES_IN_FLIGHT, `never more than the cap in flight: ${gpu.waits.length}`);
+        // the last tick that drew is the last time that counts: finish what is waiting and run one more
+        await gpu.finish(gpu.waits.length);
+        env.tick();
+        const seconds = (env.clock.t - t0) / 1000;
+        const moved = z0 - f.camera.eye[2];
+        ctx.near(moved, 14 * seconds, 1e-6, `${moved.toFixed(4)} m moved in ${seconds.toFixed(4)} s at 14 m/s`);
+        held.on = false;
+        await gpu.finish(gpu.waits.length);
+        env.drain();
+        ctx.eq(env.sched.pending, null, 'after the release the loop sleeps');
+      } finally { if (gpu) gpu.restore(); env.done(); }
+    },
+  },
+  {
+    name: 'frame: a wait for the GPU that fails (a rejected promise) still frees its slot: the next tick draws',
+    break: 'frame-inflight-leaks-on-reject',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { probe: false, cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        gpu = fakeGpu(env);
+        f.start(env.sched);
+        f.invalidate();
+        env.tick();
+        f.invalidate();
+        env.tick();
+        ctx.eq(gpu.waits.length, 2, 'two frames in flight');
+        const drawn = f.frames;
+        f.invalidate();
+        env.tick();
+        ctx.eq(f.frames, drawn, 'behind by 2: the tick draws nothing');
+        await gpu.fail(1);
+        ctx.eq(f.stats().inFlight, 1, 'the failed wait gave its slot back');
+        env.drain(3);
+        ctx.eq(f.frames, drawn + 1, 'the next tick draws');
+        await gpu.fail(gpu.waits.length);
+        ctx.eq(f.stats().inFlight, 0, 'every failed wait gave its slot back');
+        env.drain();
+        ctx.eq(env.sched.pending, null, 'and the loop sleeps');
+      } finally { if (gpu) gpu.restore(); env.done(); }
+    },
+  },
+  {
+    name: 'frame: behind the GPU a skipped tick loses nothing: an owed probe is sent afterwards, the eye still eases to the ground, and a change asked for meanwhile is drawn',
+    break: 'frame-skip-no-wake',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        f.camera.setPose({ eye: [0, 3, 0], yaw: 0, pitch: 0 });
+        f.start(env.sched);
+        env.drain();
+        await f.whenIdle(); // the real frames are done before the stand-in GPU takes over
+        await settle();
+        gpu = fakeGpu(env);
+        f.invalidate(); env.tick(); // two pictures that the GPU does not finish
+        f.invalidate(); env.tick();
+        ctx.eq(gpu.waits.length, 2, 'two frames in flight');
+        f.setMode('walk'); // a probe is owed (and the picture changes)
+        const drawn = f.frames;
+        for (let i = 0; i < 10; i++) {
+          ctx.eq(env.tick(), true, `behind, tick ${i + 1}: the loop is still there`);
+        }
+        ctx.eq(f.frames, drawn, 'nothing was drawn meanwhile');
+        ctx.eq(f.flycam.inFlight, false, 'and the probe has not been sent');
+        await gpu.finish(gpu.waits.length);
+        ctx.eq(env.tick(), true, 'the GPU caught up: a tick runs');
+        ctx.eq(f.frames, drawn + 1, 'the change asked for meanwhile is drawn');
+        ctx.eq(f.flycam.inFlight, true, 'and the owed probe is sent');
+        ctx.assert(await until(() => env.sched.pending !== null), 'its answer wakes the loop');
+        // the eye eases down: the GPU finishes every frame at once, so the cap does not get in the way
+        let guard = 0;
+        while (env.sched.pending !== null && guard++ < 400) {
+          env.tick();
+          await gpu.finish(gpu.waits.length);
+        }
+        ctx.near(f.camera.eye[1], 1.6, 1e-3, 'the eye is 1.6 m above the ground');
+        ctx.eq(f.flycam.easing, false, 'the ease is over');
+        ctx.eq(env.sched.pending, null, 'and the loop sleeps');
+      } finally { if (gpu) gpu.restore(); env.done(); }
+    },
+  },
+  {
+    name: 'frame: a wait that never ends is given up after the stall time: until then nothing is drawn, then the loop draws again, and the answers of the forgotten frames free no slot of the new ones',
+    break: 'frame-stall-never-recovers',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { probe: false, cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        gpu = fakeGpu(env);
+        f.start(env.sched);
+        f.invalidate(); env.tick();
+        f.invalidate(); env.tick();
+        ctx.eq(gpu.waits.length, 2, 'two frames in flight, and the GPU never answers');
+        const stale = gpu.waits.splice(0);
+        const drawn = f.frames;
+        f.invalidate();
+        for (let i = 0; i < 8; i++) env.tick(200); // 1.6 s of the display refreshing, the GPU silent
+        ctx.eq(f.frames, drawn, 'before the stall time: nothing drawn');
+        ctx.eq(env.sched.pending !== null, true, 'and the loop is still asking');
+        for (let i = 0; i < 5; i++) env.tick(200);
+        ctx.assert(f.frames > drawn, 'after the stall time the loop draws again');
+        ctx.eq(f.stats().inFlight, 1, 'one new frame in flight');
+        f.invalidate();
+        env.tick();
+        ctx.eq(f.stats().inFlight, 2, 'two new frames in flight');
+        for (const w of stale) w.resolve();
+        await settle();
+        ctx.eq(f.stats().inFlight, 2, 'the forgotten frames answering late free nothing');
+        f.invalidate();
+        const drawn2 = f.frames;
+        env.tick();
+        ctx.eq(f.frames, drawn2, 'so the cap still holds');
+      } finally { if (gpu) gpu.restore(); env.done(); }
+    },
+  },
+  {
+    name: 'frame: when the device is lost the loop draws nothing and asks for nothing, even behind the GPU (it does not spin)',
+    break: 'frame-lost-spins',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { probe: false, cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        gpu = fakeGpu(env);
+        f.start(env.sched);
+        f.invalidate(); env.tick();
+        f.invalidate(); env.tick();
+        ctx.eq(gpu.waits.length, 2, 'two frames in flight that will never be reported');
+        let lose = null;
+        f._watchLoss(new Promise((resolve) => { lose = resolve; }));
+        ctx.eq(f.deviceLost, false, 'the device is there');
+        lose({ reason: 'unknown' });
+        await settle();
+        ctx.eq(f.deviceLost, true, 'its loss was noticed');
+        const drawn = f.frames;
+        f.invalidate();
+        ctx.eq(env.tick(), true, 'a tick runs');
+        ctx.eq(f.frames, drawn, 'it draws nothing');
+        ctx.eq(env.sched.pending, null, 'and asks for no next tick');
+        f.wake();
+        env.tick(5000);
+        ctx.eq(f.frames, drawn, 'five seconds later: still nothing');
+        ctx.eq(env.sched.pending, null, 'and still asleep');
+      } finally { if (gpu) gpu.restore(); env.done(); }
+    },
+  },
+  {
+    name: 'frame: a GPU that answers one frame in three seconds while a key is held is slow, not stuck: the frames really queued stay bounded over a minute, and the picture is not frozen',
+    break: 'frame-stall-ignores-late-answer',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { probe: false, cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        f.camera.setPose({ eye: [0, 5, 0], yaw: 0, pitch: 0 });
+        f.flycam.setMode('free');
+        env.keys({ on: true });
+        gpu = fakeGpu(env);
+        f.start(env.sched);
+        const frames0 = f.frames;
+        let peak = 0;
+        const ticks = Math.round(60000 / TICK_MS);
+        for (let i = 0; i < ticks; i++) {
+          env.tick();
+          peak = Math.max(peak, gpu.waits.length); // every frame the GPU has not answered yet, forgotten ones included
+          if (i % 180 === 179 && gpu.waits.length > 0) await gpu.finish(1); // 180 ticks are 3 s
+        }
+        ctx.assert(peak <= 8, `at most 8 frames were ever queued on the GPU in a minute: ${peak}`);
+        ctx.assert(f.frames - frames0 >= 10, `the picture went on: ${f.frames - frames0} frames in a minute`);
+        ctx.assert(env.sched.pending !== null, 'and the loop is still running');
+      } finally { if (gpu) gpu.restore(); env.done(); }
+    },
+  },
+  {
+    name: 'frame: the frames the loop forgot answering late free no slot of the new ones: the cap still holds',
+    break: 'frame-stale-answer-frees',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { probe: false, cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        gpu = fakeGpu(env);
+        f.start(env.sched);
+        f.invalidate(); env.tick();
+        f.invalidate(); env.tick();
+        const stale = gpu.waits.splice(0);
+        ctx.eq(stale.length, 2, 'two frames in flight that the GPU does not answer');
+        f.invalidate();
+        for (let i = 0; i < 14; i++) env.tick(200); // past the stall time: the two are forgotten
+        ctx.assert(f.stats().inFlight >= 1, 'new frames were drawn');
+        f.invalidate();
+        env.tick();
+        ctx.eq(f.stats().inFlight, 2, 'two new frames in flight');
+        for (const w of stale) w.resolve();
+        await settle();
+        ctx.eq(f.stats().inFlight, 2, 'the forgotten frames answered late and freed nothing');
+        const drawn = f.frames;
+        f.invalidate();
+        env.tick();
+        ctx.eq(f.frames, drawn, 'so the cap still holds');
+      } finally { if (gpu) gpu.restore(); env.done(); }
+    },
+  },
+  {
+    name: 'frame: after the loop gave up waiting, the stall time starts again: the next frames are waited for as long as the first ones were',
+    break: 'frame-stall-timer-not-reset',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { probe: false, cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        gpu = fakeGpu(env);
+        f.start(env.sched);
+        f.invalidate(); env.tick();
+        f.invalidate(); env.tick();
+        f.invalidate();
+        for (let i = 0; i < 14; i++) env.tick(200); // the first two are given up on after 2 s
+        f.invalidate(); env.tick(); // a second frame goes up: two new ones are in flight and the GPU is silent again
+        ctx.eq(f.stats().inFlight, 2, 'two new frames in flight');
+        const drawn = f.frames;
+        f.invalidate();
+        for (let i = 0; i < 8; i++) env.tick(200); // 1.6 s
+        ctx.eq(f.frames, drawn, 'less than the stall time later: nothing is drawn and the new frames are still waited for');
+        for (let i = 0; i < 8; i++) env.tick(200);
+        ctx.assert(f.frames > drawn, 'after the stall time they are given up on too');
+      } finally { if (gpu) gpu.restore(); env.done(); }
+    },
+  },
+  {
+    name: 'frame: a run that starts while the GPU is at the cap counts its time from the first skipped tick: the distance moved is speed times the clock time',
+    break: 'frame-cap-run-loses-time',
+    rule: async (ctx) => {
+      const env = await setup(ctx, { probe: false, cap: null });
+      let gpu = null;
+      try {
+        const f = env.frame;
+        f.camera.setPose({ eye: [0, 5, 0], yaw: 0, pitch: 0 });
+        f.flycam.setMode('free');
+        const held = { on: false };
+        env.keys(held);
+        gpu = fakeGpu(env);
+        f.start(env.sched);
+        f.invalidate(); env.tick();
+        f.invalidate(); env.tick();
+        env.drain();
+        ctx.eq(gpu.waits.length, 2, 'two frames in flight: the GPU is at the cap');
+        ctx.eq(env.sched.pending, null, 'and the loop is idle');
+        const z0 = f.camera.eye[2];
+        held.on = true; // a key goes down
+        f.wake();
+        const t0 = env.clock.t + TICK_MS; // the first tick of the run: skipped
+        for (let i = 0; i < 3; i++) ctx.eq(env.tick(), true, `skipped tick ${i + 1} runs`);
+        ctx.eq(f.camera.eye[2], z0, 'nothing moved while the GPU was at the cap');
+        await gpu.finish(1);
+        env.tick(); // draws
+        for (let i = 0; i < 10; i++) { env.tick(); await gpu.finish(gpu.waits.length); }
+        const seconds = (env.clock.t - t0) / 1000;
+        const moved = z0 - f.camera.eye[2];
+        ctx.near(moved, 14 * seconds, 1e-6, `${moved.toFixed(4)} m moved in ${seconds.toFixed(4)} s at 14 m/s`);
+        held.on = false;
+        await gpu.finish(gpu.waits.length);
+        env.drain();
+        ctx.eq(env.sched.pending, null, 'after the release the loop sleeps');
+      } finally { if (gpu) gpu.restore(); env.done(); }
     },
   },
 ];
