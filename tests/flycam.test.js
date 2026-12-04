@@ -17,9 +17,13 @@
 // height, when a ground probe is asked for, and orbit as an operation on the one camera state.
 
 import { Camera, MAX_PITCH } from '../src/core/camera.js';
-import { FlyCam, noIntents, MAX_DT, MAX_STEP_UP, STEP_UP_PER_METRE, MAX_PROBE_ALLOWANCE, ORBIT_PIVOT_DISTANCE, PROBE_INTERVAL_MS } from '../src/core/flycam.js';
+import {
+  FlyCam, noIntents, MAX_DT, MAX_STEP_UP, STEP_UP_PER_METRE, MAX_PROBE_ALLOWANCE, ORBIT_PIVOT_DISTANCE, PROBE_INTERVAL_MS, ORBIT_STEP,
+} from '../src/core/flycam.js';
 
 const deg = Math.PI / 180;
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const gap = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 const horizontal = (a, b) => Math.hypot(b[0] - a[0], b[2] - a[2]);
 
 /** A fly camera in `mode` at `eye`, looking with `yaw` and `pitch`. */
@@ -37,6 +41,77 @@ function hold(fc, keys, seconds, fps = 60) {
   const steps = Math.round(seconds * fps);
   for (let i = 0; i < steps; i++) fc.update(1 / fps, intents);
 }
+
+const cube = (centre, half) => ({ min: centre.map((v) => v - half), max: centre.map((v) => v + half), cube: true });
+
+/** Frame each box from each view at each aspect and check what the picture shows (worked out here from the eye in f64). */
+async function checkFraming(ctx, boxes) {
+  const views = [
+    ['oblique', { yaw: 0.7, pitch: -0.6 }],
+    ['straight ahead', { yaw: 2.2, pitch: 0 }],
+    ['top', null],
+    ['right', null],
+  ];
+  for (const aspect of [16 / 9, 4 / 3, 1, 0.5]) {
+    for (const [boxName, box] of Object.entries(boxes)) {
+      for (const [viewName, pose] of views) {
+        const what = `${boxName}, ${viewName}, aspect ${aspect.toFixed(2)}`;
+        const camera = new Camera();
+        const fc = new FlyCam(camera);
+        if (pose) camera.setPose({ eye: [7, 3, 9], ...pose });
+        else { fc.viewFrom(viewName); camera.eye = [7, 3, 9]; }
+        const f0 = camera.forward;
+        const yaw0 = camera.yaw;
+        const pitch0 = camera.pitch;
+        ctx.eq(fc.frameBox(box.min, box.max, aspect), true, `${what}: framed`);
+        const f1 = camera.forward;
+        for (let c = 0; c < 3; c++) ctx.eq(f1[c], f0[c], `${what}: the view direction is kept, component ${c}`);
+        ctx.eq(camera.yaw, yaw0, `${what}: yaw kept`);
+        ctx.eq(camera.pitch, pitch0, `${what}: pitch kept`);
+        const centre = [0, 1, 2].map((c) => (box.min[c] + box.max[c]) / 2);
+        ctx.near(gap(fc.pivot, centre), 0, 1e-9, `${what}: the pivot is the centre of the box`);
+        ctx.near(gap(camera.eye, centre), fc.orbitDistance, 1e-6, `${what}: the orbit distance is the distance to the pivot`);
+        ctx.eq(fc.mode, 'orbit', `${what}: orbit mode`);
+        // how much of the half-width and half-height of the picture each corner takes, worked out from the eye in f64
+        const r = camera.right;
+        const u = camera.up;
+        const tanY = Math.tan(camera.fovY / 2);
+        const tanX = tanY * aspect;
+        let fx = 0;
+        let fy = 0;
+        let minDepth = Infinity;
+        for (let k = 0; k < 8; k++) {
+          const rel = [0, 1, 2].map((c) => (k & (1 << c) ? box.max[c] : box.min[c]) - camera.eye[c]);
+          const z = dot(rel, f1);
+          minDepth = Math.min(minDepth, z);
+          fx = Math.max(fx, Math.abs(dot(rel, r)) / (z * tanX));
+          fy = Math.max(fy, Math.abs(dot(rel, u)) / (z * tanY));
+        }
+        const fill = Math.max(fx, fy);
+        ctx.assert(minDepth > 0, `${what}: the whole box is in front of the eye`);
+        ctx.assert(camera.near >= 0.001 && camera.near <= 0.1, `${what}: the near distance ${camera.near} is between 1 mm and the default`);
+        ctx.assert(minDepth >= 3.99 * camera.near, `${what}: the nearest corner (${minDepth} m) is at least four near distances away, so nothing is clipped`);
+        if (box.cube && box.max[0] - box.min[0] >= 0.5) ctx.eq(camera.near, 0.1, `${what}: a cube of half a metre or more leaves the near distance alone`);
+        ctx.assert(fill >= 0.8 && fill <= 1.0001, `${what}: the box fills ${(fill * 100).toFixed(1)} % of the picture along its limiting direction (want 80 to 100)`);
+      }
+    }
+  }
+}
+
+const bigBoxes = {
+  'a 1 m cube': cube([0, 0, 0], 0.5),
+  'a 1 m cube 20 km out': cube([20000, 1.5, -20000], 0.5),
+  'a 5 km cube': cube([0, 0, 0], 2500),
+  'a 5 km cube 20 km out': cube([-20000, 2500, 20000], 2500),
+  'a 5 km by 20 m by 40 m slab 20 km out': { min: [17500, 0, 19980], max: [22500, 20, 20020], cube: false },
+  'a 1 m by 1 mm by 1 m sheet': { min: [100, 5, 5], max: [101, 5.001, 6], cube: false },
+};
+const smallBoxes = {
+  'a 10 cm cube': cube([0, 0, 0], 0.05),
+  'a 5 cm cube': cube([3, 1, -2], 0.025),
+  'a 1 cm cube': cube([-3, 1, 2], 0.005),
+  'a 1 cm cube 20 km out': cube([20000, 1.5, -20000], 0.005),
+};
 
 export const tests = [
   {
@@ -403,6 +478,280 @@ export const tests = [
       ctx.assert(s.up[1] > 0, 'up points up');
       ctx.eq(s.fovY, camera.fovY, 'snapshot fovY');
       ctx.eq(s.near, camera.near, 'snapshot near');
+    },
+  },
+  {
+    name: 'flycam: viewFrom looks at the pivot from the front, back, right, left, top and bottom as Blender does (in glTF axes), keeping the pivot and the distance',
+    break: 'view-front-axis-sign',
+    rule: async (ctx) => {
+      // worked out here from Blender's views and its glTF export with +Y up (x = x, y = z, z = -y): the direction each looks along, and the top of the picture
+      const expected = {
+        front: { forward: [0, 0, -1], up: [0, 1, 0] },
+        back: { forward: [0, 0, 1], up: [0, 1, 0] },
+        right: { forward: [-1, 0, 0], up: [0, 1, 0] },
+        left: { forward: [1, 0, 0], up: [0, 1, 0] },
+        top: { forward: [0, -1, 0], up: [0, 0, -1] },
+        bottom: { forward: [0, 1, 0], up: [0, 0, 1] },
+      };
+      const camera = new Camera();
+      const fc = new FlyCam(camera);
+      fc.home({ cameras: [], box: { min: [-50, 0, -50], max: [50, 20, 50] } }, 16 / 9);
+      fc.pivot = [12.5, 3, -7.25];
+      fc.orbitDistance = 40;
+      camera.setView({ target: fc.pivot, distance: 40, azimuth: 1.3, elevation: 0.4 });
+      for (const id of ['front', 'right', 'top', 'back', 'left', 'bottom', 'front', 'top', 'bottom', 'right']) {
+        fc.viewFrom(id);
+        const f = camera.forward;
+        const u = camera.up;
+        for (let c = 0; c < 3; c++) {
+          ctx.near(f[c], expected[id].forward[c], 1e-12, `${id}: forward component ${c}`);
+          ctx.near(u[c], expected[id].up[c], 1e-12, `${id}: up component ${c}`);
+        }
+        // Blender shows X to the right in Front, Back-mirrored, Top and Bottom, Y to the right in Right: right = forward x up
+        const r = camera.right;
+        const want = [f[1] * u[2] - f[2] * u[1], f[2] * u[0] - f[0] * u[2], f[0] * u[1] - f[1] * u[0]];
+        for (let c = 0; c < 3; c++) ctx.near(r[c], want[c], 1e-12, `${id}: the picture is not mirrored, right component ${c}`);
+        ctx.eq(fc.pivot.join(), '12.5,3,-7.25', `${id}: the pivot stays`);
+        ctx.near(gap(camera.eye, fc.pivot), 40, 1e-9, `${id}: the distance stays`);
+        ctx.near(fc.orbitDistance, 40, 1e-9, `${id}: the orbit distance stays`);
+        for (let c = 0; c < 3; c++) ctx.near(camera.eye[c], fc.pivot[c] - expected[id].forward[c] * 40, 1e-9, `${id}: the eye is on the side it looks from, component ${c}`);
+        ctx.eq(fc.mode, 'orbit', `${id}: orbit mode`);
+      }
+      // from a fly mode the pivot is taken ahead of the eye first, as entering orbit does, and the view then goes round it
+      for (const mode of ['walk', 'drive', 'free']) {
+        fc.setMode(mode);
+        camera.setPose({ eye: [500, 30, -80], yaw: 0.9, pitch: -0.2 });
+        const ahead = camera.forward.map((v, c) => camera.eye[c] + v * ORBIT_PIVOT_DISTANCE);
+        fc.viewFrom('right');
+        ctx.eq(fc.mode, 'orbit', `from ${mode}: the view is an orbit view`);
+        ctx.near(gap(fc.pivot, ahead), 0, 1e-9, `from ${mode}: the pivot is ${ORBIT_PIVOT_DISTANCE} m ahead of where the eye was`);
+        ctx.near(gap(camera.eye, fc.pivot), ORBIT_PIVOT_DISTANCE, 1e-9, `from ${mode}: at that distance`);
+        ctx.near(camera.forward[0], -1, 1e-12, `from ${mode}: looking along -x`);
+      }
+      // an id that is not a view is refused, and nothing moves
+      const before = camera.eye.slice();
+      let thrown = null;
+      try { fc.viewFrom('diagonal'); } catch (e) { thrown = e; }
+      ctx.assert(thrown && /unknown view/.test(thrown.message), 'an unknown view throws');
+      ctx.eq(camera.eye.join(), before.join(), 'and the eye stays');
+      // the same view twice is the same camera, bit for bit
+      fc.viewFrom('top');
+      const a = camera.pose();
+      fc.viewFrom('top');
+      const b = camera.pose();
+      ctx.eq(JSON.stringify(a), JSON.stringify(b), 'Top twice is the same pose');
+      // after Top the wheel and orbit work: the mouse leaves the pole, the distance stays
+      fc.wheel(-300);
+      const d = gap(camera.eye, fc.pivot);
+      fc.orbit(0.2, -0.3);
+      ctx.near(gap(camera.eye, fc.pivot), d, 1e-9, 'orbit after Top keeps the distance');
+      ctx.near(camera.pitch, -Math.PI / 2 + 0.3, 1e-12, 'orbit after Top leaves the pole by the way the mouse went');
+    },
+  },
+  {
+    name: 'flycam: frameBox fills 80 to 100 % of the picture along its limiting direction for boxes of 1 m and 5 km, at the origin and 20 km away, keeping the view direction and centring the pivot',
+    break: 'frame-box-half-fov',
+    rule: async (ctx) => {
+      await checkFraming(ctx, bigBoxes);
+      // a box with a missing or reversed corner is refused and nothing moves
+      const camera = new Camera();
+      const fc = new FlyCam(camera);
+      fc.pivot = [1, 2, 3];
+      const before = JSON.stringify([camera.pose(), fc.pivot, fc.orbitDistance, fc.mode]);
+      for (const [min, max] of [[[0, 0, 0], [NaN, 1, 1]], [[0, 0, 0], [Infinity, 1, 1]], [[2, 0, 0], [1, 1, 1]], [[0, 0, 0], [1, 1]]]) {
+        ctx.eq(fc.frameBox(min, max, 1.5), false, `a bad box ${min} .. ${max} is refused`);
+      }
+      ctx.eq(JSON.stringify([camera.pose(), fc.pivot, fc.orbitDistance, fc.mode]), before, 'and nothing changed');
+    },
+  },
+  {
+    name: 'flycam: frameBox fills 80 to 100 % for boxes of 10 cm, 5 cm and 1 cm by lowering the near distance, which a fly mode, going home or a camera of the file gives back',
+    break: 'frame-small-box-near-floor',
+    rule: async (ctx) => {
+      await checkFraming(ctx, smallBoxes);
+      // a small box lowers the near distance; a mode that walks, a camera of the file or going home gives the old one back
+      const small = new Camera();
+      const sf = new FlyCam(small);
+      sf.home({ cameras: [], box: { min: [-5, 0, -5], max: [5, 2, 5] } }, 16 / 9);
+      const home = small.near;
+      ctx.eq(sf.frameBox([0, 0, 0], [0.05, 0.05, 0.05], 16 / 9), true, 'a 5 cm box is framed');
+      ctx.assert(small.near < home / 2, `the near distance went down for a 5 cm box: ${small.near}`);
+      ctx.eq(sf.frameBox([0, 0, 0], [0.01, 0.01, 0.01], 16 / 9), true, 'then a 1 cm box');
+      ctx.assert(small.near < 0.01, `and lower for a 1 cm box: ${small.near}`);
+      ctx.eq(sf.frameBox([0, 0, 0], [8, 8, 8], 16 / 9), true, 'then a big box');
+      ctx.eq(small.near, home, 'a big box after a small one has the old near distance again');
+      sf.frameBox([0, 0, 0], [0.01, 0.01, 0.01], 16 / 9);
+      for (const mode of ['walk', 'drive', 'free']) {
+        sf.setMode('orbit');
+        sf.frameBox([0, 0, 0], [0.01, 0.01, 0.01], 16 / 9);
+        ctx.assert(small.near < 0.01, `before ${mode}: lowered`);
+        sf.setMode(mode);
+        ctx.eq(small.near, home, `${mode} gets the old near distance back`);
+      }
+      sf.setMode('orbit');
+      sf.frameBox([0, 0, 0], [0.01, 0.01, 0.01], 16 / 9);
+      sf.home({ cameras: [], box: { min: [-5, 0, -5], max: [5, 2, 5] } }, 16 / 9);
+      ctx.eq(small.near, home, 'going home gives the old near distance back');
+      sf.frameBox([0, 0, 0], [0.01, 0.01, 0.01], 16 / 9);
+      sf.jump({ eye: [0, 1, 5], forward: [0, 0, -1], yfov: 1, znear: 0.3 });
+      ctx.eq(small.near, 0.3, 'a camera of the file brings its own near distance');
+    },
+  },
+  {
+    name: 'flycam: pan moves the eye and the pivot by the same vector, in the view plane, scaled by the distance; the view direction and the distance stay',
+    break: 'pan-moves-eye-only',
+    rule: async (ctx) => {
+      for (const [where, pivot] of [['at the origin', [0, 0, 0]], ['20 km out', [20000, 40, -20000]]]) {
+        for (const view of ['oblique', 'top', 'front']) {
+          const camera = new Camera();
+          const fc = new FlyCam(camera);
+          camera.setView({ target: pivot, distance: 10, azimuth: 0.8, elevation: 0.5 });
+          fc.pivot = pivot.slice();
+          fc.orbitDistance = 10;
+          if (view !== 'oblique') fc.viewFrom(view);
+          const what = `${where}, ${view}`;
+          const f = camera.forward;
+          const r = camera.right;
+          const u = camera.up;
+          const h10 = 2 * 10 * Math.tan(camera.fovY / 2); // the height of the view at the pivot, 10 m away
+          const e0 = camera.eye.slice();
+          const p0 = fc.pivot.slice();
+          fc.pan(0.25, -0.1);
+          const de = [0, 1, 2].map((c) => camera.eye[c] - e0[c]);
+          const dp = [0, 1, 2].map((c) => fc.pivot[c] - p0[c]);
+          for (let c = 0; c < 3; c++) ctx.near(de[c], dp[c], 1e-9, `${what}: the eye and the pivot move by the same vector, component ${c}`);
+          ctx.assert(Math.hypot(...de) > 1, `${what}: it moved (${Math.hypot(...de)} m)`);
+          ctx.near(dot(de, f), 0, 1e-9, `${what}: the move is in the view plane`);
+          ctx.near(dot(de, r), 0.25 * h10, 1e-9, `${what}: 0.25 of the view height to the right`);
+          ctx.near(dot(de, u), -0.1 * h10, 1e-9, `${what}: 0.1 of the view height down`);
+          ctx.near(gap(camera.eye, fc.pivot), 10, 1e-9, `${what}: the distance stays`);
+          const f1 = camera.forward;
+          for (let c = 0; c < 3; c++) ctx.eq(f1[c], f[c], `${what}: the view direction stays, component ${c}`);
+          // ten times as far away, ten times the move for the same pan
+          camera.placeAround(fc.pivot, 100, camera.yaw, camera.pitch);
+          fc.orbitDistance = 100;
+          const e1 = camera.eye.slice();
+          fc.pan(0.25, 0);
+          ctx.near(gap(camera.eye, e1), 0.25 * h10 * 10, 1e-8, `${what}: at 100 m the same pan moves ten times as far`);
+        }
+      }
+      // from a fly mode the pan goes with an orbit view: pivot ahead of the eye, both move
+      const camera = new Camera();
+      camera.setPose({ eye: [0, 5, 0], yaw: 0.3, pitch: 0 });
+      const fc = new FlyCam(camera);
+      fc.setMode('walk');
+      fc.pan(0.1, 0);
+      ctx.eq(fc.mode, 'orbit', 'pan is an orbit-mode operation');
+      ctx.near(gap(camera.eye, fc.pivot), ORBIT_PIVOT_DISTANCE, 1e-9, 'with the pivot ahead of the eye, as entering orbit does');
+    },
+  },
+  {
+    name: 'flycam: orbit steps keep the distance to the pivot, step after step, 24 turns of 15 degrees are once round, and the view keeps looking at the pivot',
+    break: 'orbit-step-distance-drifts',
+    rule: async (ctx) => {
+      ctx.near(ORBIT_STEP, 15 * deg, 1e-15, 'a step is 15 degrees');
+      for (const [where, pivot] of [['at the origin', [0, 0, 0]], ['20 km out', [20000, 40, -20000]]]) {
+        const camera = new Camera();
+        const fc = new FlyCam(camera);
+        camera.setView({ target: pivot, distance: 25, azimuth: 0.3, elevation: 0.2 });
+        fc.pivot = pivot.slice();
+        fc.orbitDistance = 25;
+        const yaw0 = camera.yaw;
+        const e0 = camera.eye.slice();
+        fc.orbitStep(1);
+        ctx.near(camera.yaw - yaw0, 15 * deg, 1e-12, `${where}: one step turns the view by 15 degrees`);
+        ctx.near(gap(camera.eye, pivot), 25, 1e-6, `${where}: the distance stays after one step`);
+        ctx.assert(gap(camera.eye, e0) > 5, `${where}: the eye moved`);
+        for (let i = 0; i < 23; i++) fc.orbitStep(1);
+        ctx.near(gap(camera.eye, e0), 0, 1e-6, `${where}: 24 steps are once round`);
+        fc.orbitStep(-1);
+        fc.orbitStep(1);
+        ctx.near(gap(camera.eye, e0), 0, 1e-6, `${where}: a step back undoes a step`);
+        // steps up and down, mixed, through the poles and back: the distance never drifts and the view looks at the pivot
+        for (let i = 0; i < 60; i++) {
+          fc.orbitStep(i % 3 === 0 ? -1 : 1, i % 5 === 0 ? 1 : -1);
+          ctx.near(gap(camera.eye, pivot), 25, 1e-6, `${where}: the distance after mixed step ${i + 1}`);
+          const f = camera.forward;
+          const to = [0, 1, 2].map((c) => (pivot[c] - camera.eye[c]) / 25);
+          for (let c = 0; c < 3; c++) ctx.near(f[c], to[c], 1e-9, `${where}: the view looks at the pivot, component ${c}`);
+          ctx.assert(Math.abs(camera.pitch) <= Math.PI / 2, `${where}: the lifts stop at straight up or down`);
+        }
+      }
+      // from a fly mode the step goes round a pivot ahead of the eye
+      const camera = new Camera();
+      camera.setPose({ eye: [0, 5, 0], yaw: 0.3, pitch: 0 });
+      const fc = new FlyCam(camera);
+      fc.setMode('free');
+      fc.orbitStep(1);
+      ctx.eq(fc.mode, 'orbit', 'a step is an orbit-mode operation');
+      ctx.near(gap(camera.eye, fc.pivot), ORBIT_PIVOT_DISTANCE, 1e-9, 'the distance to the pivot is the one entering orbit gives');
+    },
+  },
+  {
+    name: 'flycam: six lift steps from Front land exactly on Top (and on Bottom the other way), a step back from a pole is on the 15 degree grid',
+    break: 'orbit-step-stops-at-89',
+    rule: async (ctx) => {
+      for (const [where, pivot] of [['at the origin', [0, 0, 0]], ['20 km out', [20000, 40, -20000]]]) {
+        const camera = new Camera();
+        const fc = new FlyCam(camera);
+        camera.setView({ target: pivot, distance: 25, azimuth: 0.3, elevation: 0.2 });
+        fc.pivot = pivot.slice();
+        fc.orbitDistance = 25;
+        for (const [id, sign, end] of [['top', 1, -Math.PI / 2], ['bottom', -1, Math.PI / 2]]) {
+          fc.viewFrom('front');
+          fc.orbitStep(0, sign);
+          ctx.near(camera.pitch, -sign * 15 * deg, 1e-12, `${where}, ${id}: one lift is 15 degrees`);
+          ctx.assert(sign * (camera.eye[1] - pivot[1]) > 0, `${where}, ${id}: a positive lift raises the eye, a negative one lowers it`);
+          for (let i = 2; i <= 5; i++) {
+            fc.orbitStep(0, sign);
+            ctx.near(camera.pitch, -sign * i * 15 * deg, 1e-12, `${where}, ${id}: lift ${i}`);
+          }
+          fc.orbitStep(0, sign);
+          ctx.eq(camera.pitch, end, `${where}, ${id}: the sixth lift lands exactly on the pole`);
+          fc.orbitStep(0, sign);
+          ctx.eq(camera.pitch, end, `${where}, ${id}: a seventh stays`);
+          const reached = camera.pose();
+          fc.viewFrom(id);
+          const view = camera.pose();
+          ctx.eq(reached.pitch, view.pitch, `${where}, ${id}: six lifts from Front are the ${id} view, pitch`);
+          ctx.eq(reached.yaw, view.yaw, `${where}, ${id}: and yaw`);
+          ctx.near(gap(reached.eye, view.eye), 0, 1e-9, `${where}, ${id}: and eye`);
+          fc.orbitStep(0, -sign);
+          ctx.near(camera.pitch, end + sign * 15 * deg, 1e-12, `${where}, ${id}: one step back from the pole is on the 15 degree grid`);
+          ctx.near(gap(camera.eye, pivot), 25, 1e-6, `${where}, ${id}: the distance stays`);
+        }
+        // a lift of 15 degrees from 80 degrees passes the pole and lands on it
+        fc.viewFrom('front');
+        camera.placeAround(pivot, 25, 0.4, -80 * deg);
+        fc.orbitStep(0, 1);
+        ctx.eq(camera.pitch, -Math.PI / 2, `${where}: a step that passes the pole lands on it`);
+        ctx.near(camera.yaw, 0.4, 1e-12, `${where}: with the yaw kept`);
+      }
+    },
+  },
+  {
+    name: 'flycam: an orbit step with a positive turn turns the view left by 15 degrees and swings the eye to the right of the old view, a negative one the other way',
+    break: 'orbit-step-turn-sign',
+    rule: async (ctx) => {
+      for (const sign of [1, -1]) {
+        const camera = new Camera();
+        const fc = new FlyCam(camera);
+        const pivot = [20000, 40, -20000];
+        camera.setView({ target: pivot, distance: 25, azimuth: 0.3, elevation: 0.2 });
+        fc.pivot = pivot.slice();
+        fc.orbitDistance = 25;
+        const yaw0 = camera.yaw;
+        const right0 = camera.right;
+        const pitch0 = camera.pitch;
+        const e0 = camera.eye.slice();
+        fc.orbitStep(sign);
+        // yaw grows to the left (as in orbit()), so the view turns left and the eye goes round to the right
+        ctx.near(camera.yaw - yaw0, sign * 15 * deg, 1e-12, `turns ${sign}: the signed change of yaw`);
+        ctx.near(camera.pitch, pitch0, 1e-12, 'the pitch stays');
+        const move = [0, 1, 2].map((c) => camera.eye[c] - e0[c]);
+        ctx.near(dot(move, right0), sign * 25 * Math.cos(pitch0) * Math.sin(15 * deg), 1e-6, `turns ${sign}: the eye moved along the old right vector, to the ${sign > 0 ? 'right' : 'left'}`);
+        ctx.near(move[1], 0, 1e-9, 'and not up or down');
+      }
     },
   },
 ];

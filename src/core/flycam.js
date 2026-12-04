@@ -37,9 +37,17 @@
 // not taken for the ground. Where the ground is not known (just after a switch from orbit or free,
 // or a jump) the probe starts at the eye. If it finds nothing within PROBE_RANGE below its start,
 // the eye height is kept.
+//
+// Views and framing (orbit mode). `viewFrom(id)` looks at the pivot from one of the six sides of
+// `VIEWS` in camera.js (front, back, right, left, top, bottom), keeping the pivot and the distance;
+// `frameBox(min, max, aspect)` puts the pivot at the centre of a box and backs the eye off until the
+// box fills FRAME_FILL of the picture, keeping the view direction; `pan` moves the eye and the pivot
+// together in the view plane; `orbitStep` turns round the pivot by whole steps of ORBIT_STEP. All
+// four are cuts (no animation) and all four end in orbit mode, the way `home` does: from a fly mode
+// the pivot is first taken ahead of the eye, as `setMode('orbit')` does.
 
 import { isBroken } from './testhooks.js';
-import { startViewOf } from './camera.js';
+import { MAX_PITCH, POLE_PITCH, startViewOf, viewAngles } from './camera.js';
 
 export const MODES = Object.freeze(['orbit', 'walk', 'drive', 'free']);
 export const WALK_SPEED = 1.4; // m/s
@@ -58,6 +66,10 @@ export const HEIGHT_TIME_CONSTANT = 0.12; // seconds
 export const LOOK_RADIANS_PER_PIXEL = 0.0022;
 export const MIN_FREE_SPEED = 0.1;
 export const MAX_FREE_SPEED = 10000;
+export const FRAME_FILL = 0.9; // the share of the half-width or half-height of the picture the farthest corner of a framed box reaches
+export const ORBIT_STEP = 15 * Math.PI / 180; // radians: one step of `orbitStep`
+export const MIN_NEAR = 0.001; // metres: the least `frameBox` lowers the near distance to
+export const NEAR_SHARE = 0.25; // `frameBox` keeps the near distance at most this share of the nearest corner's depth
 const SETTLED = 0.0005; // metres: closer than this to the wanted height, the eye is there
 
 /** The intents of a moment with nothing pressed. */
@@ -95,6 +107,7 @@ export class FlyCam {
     this.epoch = 0; // counts mode switches and jumps: a probe answer from before one of them is stale
     this.sentEpoch = 0;
     this.easing = false; // the eye height is moving towards its wanted value
+    this.nearBase = null; // the near distance before `frameBox` lowered it for a small box, or null
   }
 
   get followsGround() { return this.mode === 'walk' || this.mode === 'drive'; }
@@ -123,6 +136,7 @@ export class FlyCam {
     const was = this.mode;
     this.mode = mode;
     this.epoch++;
+    if (mode !== 'orbit') this._restoreNear();
     if (mode === 'orbit') {
       // the old distance is the one of the start view or of the last zoom (kilometres for a big file): from a
       // fly mode the pivot is a short way ahead, until picking can take the depth under the screen centre
@@ -151,6 +165,7 @@ export class FlyCam {
     this.pivot = s.pivot;
     this.orbitDistance = s.distance;
     this.mode = 'orbit';
+    this.nearBase = null; // the start view set its own near distance
     this._forgetGround();
     return s.kind;
   }
@@ -160,6 +175,7 @@ export class FlyCam {
     const f = record.forward;
     this.camera.setLookFrom(record.eye, f, record.up);
     this.camera.setPose({ fovY: record.yfov, near: Math.max(record.znear, 0.01) });
+    this.nearBase = null; // the camera of the file has its own near distance
     this.orbitDistance = ORBIT_PIVOT_DISTANCE;
     const l = Math.hypot(f[0], f[1], f[2]) || 1;
     const e = record.eye;
@@ -194,6 +210,127 @@ export class FlyCam {
   orbit(dAzimuth, dElevation) {
     if (this.mode !== 'orbit') return;
     this.camera.orbitAround(this.pivot, dAzimuth, dElevation);
+  }
+
+  // ---------------------------------------------------------------- views, framing, pan, steps
+
+  /** Orbit mode for the operations below; from another mode the pivot is taken ahead of the eye. */
+  _enterOrbit() {
+    if (this.mode !== 'orbit') this.setMode('orbit');
+  }
+
+  /** Give the camera back the near distance it had before `frameBox` lowered it, if it did. */
+  _restoreNear() {
+    if (this.nearBase === null) return;
+    this.camera.near = this.nearBase;
+    this.nearBase = null;
+    this.camera.touch();
+  }
+
+  /** The distance from the eye to the pivot (never closer than twice the near distance, as `dolly` keeps it). */
+  _pivotDistance() {
+    const e = this.camera.eye;
+    const p = this.pivot;
+    return Math.max(this.camera.near * 2, Math.hypot(e[0] - p[0], e[1] - p[1], e[2] - p[2]));
+  }
+
+  /**
+   * Look at the pivot from one side: `id` is a key of `VIEWS` (front, back, right, left, top, bottom).
+   * The pivot and the distance stay; the eye goes to the other side of the pivot. Top and Bottom are
+   * exactly straight down and up with a defined yaw, so the top of the picture is the same every time.
+   * Throws for an id that is not in the table.
+   */
+  viewFrom(id) {
+    const { yaw, pitch } = viewAngles(id);
+    this._enterOrbit();
+    const d = this._pivotDistance();
+    this.camera.placeAround(this.pivot, d, yaw, pitch);
+    this.orbitDistance = d;
+  }
+
+  /**
+   * Frame a world box (`min`, `max`: [x, y, z] in f64): the pivot goes to its centre and the eye backs off
+   * along the current view direction until the farthest corner reaches FRAME_FILL of the half-width or
+   * half-height of the picture, whichever it reaches first, so the box fills between 80 and 100 % of the
+   * smaller field of view whatever its shape (a box that is long one way fills the picture that way). A small
+   * box lowers the camera's near distance to NEAR_SHARE of the nearest corner's depth (never below MIN_NEAR, never
+   * above what it was), so the box is not clipped and the eye need not stay back; going home, to a camera of the
+   * file or to a fly mode gives the old near distance back. Works anywhere in f64 space.
+   * @param {number} aspect width / height of the picture
+   * @returns {boolean} false (nothing changed) when the box has a missing or reversed corner
+   */
+  frameBox(min, max, aspect = 1) {
+    for (let c = 0; c < 3; c++) if (!(Number.isFinite(min[c]) && Number.isFinite(max[c]) && min[c] <= max[c])) return false;
+    this._enterOrbit();
+    const cam = this.camera;
+    const centre = [0, 1, 2].map((c) => (min[c] + max[c]) / 2);
+    const half = [0, 1, 2].map((c) => (max[c] - min[c]) / 2);
+    const f = cam.forward;
+    const r = cam.right;
+    const u = cam.up;
+    const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+    const tanY = Math.tan(cam.fovY / (isBroken('frame-box-half-fov') ? 1 : 2)); // planted break: the whole angle for the half angle
+    const tanX = tanY * a;
+    // planted break: the near distance stays and the eye is kept two near distances from the box, so a small box comes out small
+    const keepNear = isBroken('frame-small-box-near-floor');
+    const nearBase = this.nearBase !== null ? this.nearBase : cam.near;
+    const minDepth = keepNear ? 2 * cam.near : 4 * MIN_NEAR; // the nearest corner's depth at least
+    let d = 0;
+    let zMin = Infinity;
+    for (let k = 0; k < 8; k++) {
+      const p = [(k & 1 ? 1 : -1) * half[0], (k & 2 ? 1 : -1) * half[1], (k & 4 ? 1 : -1) * half[2]];
+      const x = Math.abs(p[0] * r[0] + p[1] * r[1] + p[2] * r[2]);
+      const y = Math.abs(p[0] * u[0] + p[1] * u[1] + p[2] * u[2]);
+      const z = p[0] * f[0] + p[1] * f[1] + p[2] * f[2]; // along the view, from the centre: the corner is at depth d + z
+      zMin = Math.min(zMin, z);
+      d = Math.max(d, x / (FRAME_FILL * tanX) - z, y / (FRAME_FILL * tanY) - z, minDepth - z);
+    }
+    if (!keepNear) {
+      const near = Math.min(nearBase, Math.max(MIN_NEAR, NEAR_SHARE * (d + zMin)));
+      if (near !== cam.near) { if (this.nearBase === null) this.nearBase = cam.near; cam.near = near; }
+      if (near === nearBase) this.nearBase = null;
+    }
+    this.pivot = centre;
+    cam.placeAround(centre, d, cam.yaw, cam.pitch);
+    this.orbitDistance = d;
+    return true;
+  }
+
+  /**
+   * Move the eye and the pivot together in the view plane. `right` and `up` are in heights of the picture
+   * at the pivot: 1 moves the camera by the height the view spans at the pivot's distance, so the scale
+   * follows the distance (a pan of the same size on the screen moves the camera ten times as far at ten
+   * times the distance). Positive values move the camera to the right and up, and the picture the other way.
+   */
+  pan(right, up) {
+    this._enterOrbit();
+    const cam = this.camera;
+    const h = 2 * this._pivotDistance() * Math.tan(cam.fovY / 2);
+    const r = cam.right;
+    const u = cam.up;
+    const m = [0, 1, 2].map((c) => (r[c] * right + u[c] * up) * h);
+    const e = cam.eye;
+    cam.eye = [e[0] + m[0], e[1] + m[1], e[2] + m[2]];
+    if (!isBroken('pan-moves-eye-only')) this.pivot = [this.pivot[0] + m[0], this.pivot[1] + m[1], this.pivot[2] + m[2]]; // planted break: the pivot stays behind
+    cam.touch();
+  }
+
+  /**
+   * Turn round the pivot by whole steps of ORBIT_STEP (15 degrees), a cut. `turns` goes round the vertical
+   * axis, `lifts` up and down, both in the sense of `orbit` (positive: the eye moves to the right, or up).
+   * The distance to the pivot stays. A lift that reaches or passes straight up or down lands exactly on it (Top
+   * and Bottom, with the yaw kept), and a step back from there lands on the 15 degree grid.
+   */
+  orbitStep(turns, lifts = 0) {
+    this._enterOrbit();
+    const cam = this.camera;
+    const d = this._pivotDistance() * (isBroken('orbit-step-distance-drifts') ? 1.01 : 1); // planted break: each step moves away a little
+    const yaw = cam.yaw + turns * ORBIT_STEP * (isBroken('orbit-step-turn-sign') ? -1 : 1); // planted break: the turn goes the other way
+    let pitch = cam.pitch - lifts * ORBIT_STEP;
+    const limit = isBroken('orbit-step-stops-at-89') ? MAX_PITCH : POLE_PITCH; // planted break: the lifts stop at the user's limit
+    if (Math.abs(pitch) >= limit - 1e-9) pitch = Math.sign(pitch) * limit;
+    cam.placeAround(this.pivot, d, yaw, pitch);
+    this.orbitDistance = d;
   }
 
   /** The wheel: orbit mode moves towards or away from the pivot, free mode scales the speed, the others ignore it. */

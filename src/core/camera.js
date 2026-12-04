@@ -27,6 +27,12 @@
 // eye around a pivot point), not a second kind of camera; the fly camera (src/core/flycam.js)
 // changes the same state. `snapshot()` is the shape the public interface (architecture note,
 // section 12) calls a Camera.
+//
+// Pitch. The user's own turning (mouse look, orbit drag) stops at MAX_PITCH, 89 degrees, so the
+// view never lands on the pole by accident. The views of an axis (`VIEWS`, used by the fly camera's
+// `viewFrom`) may set exactly +-90 degrees (`POLE_PITCH`): straight down for Top, straight up for
+// Bottom. There the horizontal part of the view direction is zero, so the right axis comes from the
+// yaw alone (right = (cos yaw, 0, -sin yaw)), and "up" on the screen is the way the yaw looks, flat.
 
 import { isBroken } from './testhooks.js';
 import { nodeKey } from './scenegraph.js';
@@ -35,6 +41,36 @@ export const DEFAULT_FOV_Y = 60 * Math.PI / 180;
 export const DEFAULT_NEAR = 0.1;
 /** The most the view may look up or down: 89 degrees (looking straight up or down has no yaw). */
 export const MAX_PITCH = 89 * Math.PI / 180;
+/** Straight up or down: only the views of an axis set it (`Camera.placeAround`). */
+export const POLE_PITCH = Math.PI / 2;
+
+/**
+ * The views of an axis, in one table: the id, the name shown to people (a change of name is one edit
+ * here; the ids are what the code and the keys use), the direction the camera looks along and the way
+ * the top of the picture points, both in glTF axes (Y up, the camera of a file looks along -Z).
+ *
+ * The convention is Blender's, mapped into glTF space the way Blender's glTF exporter does with "+Y up":
+ * x_gltf = x_blender, y_gltf = z_blender, z_gltf = -y_blender. Blender's Front looks along +Y (X to the
+ * right, Z up), which is -Z in glTF; Right looks along -X; Top looks down with Y up on the screen, which is
+ * -Z in glTF (X to the right in both); Bottom looks up with Y down on the screen (+Z in glTF); Back and Left
+ * are the opposite sides of Front and Right.
+ *
+ *   id      forward (glTF)   up on screen (glTF)   yaw      pitch
+ *   front   ( 0,  0, -1)     (0, 1,  0)            0        0
+ *   back    ( 0,  0,  1)     (0, 1,  0)            pi       0
+ *   right   (-1,  0,  0)     (0, 1,  0)            pi/2     0
+ *   left    ( 1,  0,  0)     (0, 1,  0)            -pi/2    0
+ *   top     ( 0, -1,  0)     (0, 0, -1)            0        -pi/2
+ *   bottom  ( 0,  1,  0)     (0, 0,  1)            0        +pi/2
+ */
+export const VIEWS = Object.freeze({
+  front: Object.freeze({ label: 'Front', forward: Object.freeze([0, 0, -1]), up: Object.freeze([0, 1, 0]) }),
+  back: Object.freeze({ label: 'Back', forward: Object.freeze([0, 0, 1]), up: Object.freeze([0, 1, 0]) }),
+  right: Object.freeze({ label: 'Right', forward: Object.freeze([-1, 0, 0]), up: Object.freeze([0, 1, 0]) }),
+  left: Object.freeze({ label: 'Left', forward: Object.freeze([1, 0, 0]), up: Object.freeze([0, 1, 0]) }),
+  top: Object.freeze({ label: 'Top', forward: Object.freeze([0, -1, 0]), up: Object.freeze([0, 0, -1]) }),
+  bottom: Object.freeze({ label: 'Bottom', forward: Object.freeze([0, 1, 0]), up: Object.freeze([0, 0, 1]) }),
+});
 
 const norm = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -60,10 +96,25 @@ export function yawOf(f, up) {
   return wrapYaw(Math.atan2(-f[0], -f[2]));
 }
 
-/** Pitch kept inside +-MAX_PITCH. */
-export function clampPitch(pitch) {
+/**
+ * Pitch kept inside +-MAX_PITCH. `from`, the pitch before the turn, lets the user leave a pole view
+ * (exactly +-90 degrees, set by a view of an axis) by turning back towards the horizon without a snap:
+ * on its own side of the limit the pitch may not grow past `from`.
+ */
+export function clampPitch(pitch, from = 0) {
   if (isBroken('flycam-pitch-unclamped')) return pitch;
-  return Math.max(-MAX_PITCH, Math.min(MAX_PITCH, pitch));
+  const lo = from < -MAX_PITCH ? Math.max(from, -POLE_PITCH) : -MAX_PITCH; // a pole view's own side may be left, not gone deeper into
+  const hi = from > MAX_PITCH ? Math.min(from, POLE_PITCH) : MAX_PITCH;
+  return Math.max(lo, Math.min(hi, pitch));
+}
+
+/**
+ * `clampPitch`, except that exactly straight up or down is kept: a pose read back (`pose()`) at Top or Bottom
+ * is set back there by `setPose` and `setView`. Anything else past 89 degrees is still clamped.
+ */
+function keepPole(pitch) {
+  if (Math.abs(pitch) === POLE_PITCH && !isBroken('setpose-drops-pole')) return pitch; // planted break: the pole is clamped to 89 degrees
+  return clampPitch(pitch);
 }
 
 /** An angle brought into (-pi, pi]. */
@@ -73,6 +124,19 @@ export function wrapYaw(yaw) {
   if (y > Math.PI) y -= turn;
   else if (y <= -Math.PI) y += turn;
   return y;
+}
+
+/**
+ * The camera angles of the view `id` of `VIEWS`: `{ yaw, pitch, label }`, pitch exactly +-pi/2 for Top and
+ * Bottom. Throws for an id that is not in the table.
+ */
+export function viewAngles(id) {
+  if (!Object.hasOwn(VIEWS, id)) throw new Error(`unknown view: ${id}`);
+  // planted break: the front looks the wrong way along the axis, towards the viewer
+  const v = id === 'front' && isBroken('view-front-axis-sign') ? VIEWS.back : VIEWS[id];
+  const f = v.forward;
+  const pitch = Math.asin(Math.max(-1, Math.min(1, f[1])));
+  return { yaw: yawOf(f, v.up) + 0, pitch, label: VIEWS[id].label }; // + 0: no minus zero
 }
 
 export class Camera {
@@ -87,13 +151,22 @@ export class Camera {
     this.revision = 0;
   }
 
+  /** Whether the view is straight up or down (a view of an axis): the horizontal part of `forward` is exactly zero. */
+  get atPole() { return Math.abs(this.pitch) >= POLE_PITCH; }
+
   /** The unit view direction. */
   get forward() {
+    if (this.atPole) return [0, Math.sign(this.pitch), 0];
     const c = Math.cos(this.pitch);
     return [-Math.sin(this.yaw) * c, Math.sin(this.pitch), -Math.cos(this.yaw) * c];
   }
 
-  get right() { return norm(cross(this.forward, [0, 1, 0])); }
+  /** The unit axis to the right of the picture, horizontal; from the yaw alone at a pole, where the cross product has nothing to go on. */
+  get right() {
+    if (this.atPole && !isBroken('camera-pole-basis-degenerate')) return [Math.cos(this.yaw), 0, -Math.sin(this.yaw)]; // planted break: the cross product of a vertical forward is zero
+    return norm(cross(this.forward, [0, 1, 0]));
+  }
+
   get up() { return cross(this.right, this.forward); }
 
   touch() { this.revision++; }
@@ -112,7 +185,7 @@ export class Camera {
   setPose({ eye, yaw, pitch, fovY, near }) {
     if (eye) this.eye = eye.slice();
     if (yaw !== undefined) this.yaw = wrapYaw(yaw);
-    if (pitch !== undefined) this.pitch = clampPitch(pitch);
+    if (pitch !== undefined) this.pitch = keepPole(pitch);
     if (fovY !== undefined) this.fovY = fovY;
     if (near !== undefined) this.near = near;
     this.touch();
@@ -121,7 +194,7 @@ export class Camera {
   /** Turn the view by `dYaw` and `dPitch` radians, the eye staying where it is. */
   look(dYaw, dPitch) {
     this.yaw = wrapYaw(this.yaw + dYaw);
-    this.pitch = clampPitch(this.pitch + dPitch);
+    this.pitch = clampPitch(this.pitch + dPitch, this.pitch);
     this.touch();
   }
 
@@ -129,9 +202,22 @@ export class Camera {
   orbitAround(pivot, dAzimuth, dElevation) {
     const d = Math.hypot(this.eye[0] - pivot[0], this.eye[1] - pivot[1], this.eye[2] - pivot[2]) * (isBroken('orbit-distance-drifts') ? 1.01 : 1);
     this.yaw = wrapYaw(this.yaw + dAzimuth);
-    this.pitch = clampPitch(this.pitch - dElevation);
+    this.pitch = clampPitch(this.pitch - dElevation, this.pitch);
     const f = this.forward;
     this.eye = [pivot[0] - f[0] * d, pivot[1] - f[1] * d, pivot[2] - f[2] * d];
+    this.touch();
+  }
+
+  /**
+   * Put the eye `distance` from `pivot`, looking at it with this yaw and pitch. Unlike every other way of
+   * setting the pitch this one allows exactly +-90 degrees (the views of an axis).
+   */
+  placeAround(pivot, distance, yaw, pitch) {
+    this.yaw = wrapYaw(yaw);
+    // planted break: the pole is clamped like the user's own turning, so Top looks 1 degree short of straight down
+    this.pitch = isBroken('view-top-pitch-clamped') ? clampPitch(pitch) : Math.max(-POLE_PITCH, Math.min(POLE_PITCH, pitch));
+    const f = this.forward;
+    this.eye = [pivot[0] - f[0] * distance, pivot[1] - f[1] * distance, pivot[2] - f[2] * distance];
     this.touch();
   }
 
@@ -154,7 +240,7 @@ export class Camera {
     let t = target;
     if (!t) { const f0 = this.forward; t = [this.eye[0] + f0[0] * d, this.eye[1] + f0[1] * d, this.eye[2] + f0[2] * d]; }
     this.yaw = wrapYaw(azimuth !== undefined ? azimuth : this.yaw);
-    this.pitch = clampPitch(elevation !== undefined ? -elevation : this.pitch);
+    this.pitch = elevation !== undefined ? keepPole(-elevation) : clampPitch(this.pitch, this.pitch);
     const f = this.forward;
     this.eye = [t[0] - f[0] * d, t[1] - f[1] * d, t[2] - f[2] * d];
     if (fovY !== undefined) this.fovY = fovY;
