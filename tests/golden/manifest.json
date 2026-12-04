@@ -1,0 +1,90 @@
+{
+  "format": 1,
+  "frames": 2,
+  "msaa": 4,
+  "scenes": {
+    "clusters": "c5dd00e9c415457dbdc8db5f92ff6cd039963c0b44bbced5fdcd028caf7af64b",
+    "double-sided": "b9c699ac292cab8d69426e0c12a896cfbd5527857d4bc165afd0e60a96c9cfb3",
+    "far": "1b5f3a1f9ea0a2b01834233c7ae7849bdfdabe9aaf63032d7e774a59a73ec25b",
+    "ground-boxes": "f703c3f62bcc61b2dccb3ec3458cc93820bb3788cc0a80db4999cd521eaf6405",
+    "mirrored": "0dc4847458559f0c6f9075e073588e32622d5c6e8b297a43fcc49581399c25b1"
+  },
+  "sets": {
+    "amd-rdna-2": {
+      "adapter": {
+        "architecture": "rdna-2",
+        "description": "",
+        "device": "",
+        "vendor": "amd"
+      },
+      "chrome": "158.0.0.0",
+      "note": "first set, recorded from the tree that pins today's picture",
+      "pictures": {
+        "clusters.over.occlusion-off": "58b2d5c17c9663d26aaf44576130197412d0666e233cfcfae8b578cb6bcb47e5",
+        "clusters.over.occlusion-on": "58b2d5c17c9663d26aaf44576130197412d0666e233cfcfae8b578cb6bcb47e5",
+        "clusters.wall.occlusion-off": "16529cf3558de534eb07cee155a7b66f6a284c9ee91488f9e142c4e2669e2160",
+        "clusters.wall.occlusion-on": "16529cf3558de534eb07cee155a7b66f6a284c9ee91488f9e142c4e2669e2160",
+        "double-sided.behind.occlusion-off": "1e3635514e0ca41ac896b1f1fd5338128efe056ad06d0b26cb9c0cd474f5e302",
+        "double-sided.behind.occlusion-on": "1e3635514e0ca41ac896b1f1fd5338128efe056ad06d0b26cb9c0cd474f5e302",
+        "double-sided.front.occlusion-off": "52663767bdb68817855ae832bddf3a305e951684b189d8d251924341a22791d7",
+        "double-sided.front.occlusion-on": "52663767bdb68817855ae832bddf3a305e951684b189d8d251924341a22791d7",
+        "far.high.occlusion-off": "10e614d8ce3b314742acea298ec260b41b6641e093667bfe20b6153bef2e2123",
+        "far.high.occlusion-on": "10e614d8ce3b314742acea298ec260b41b6641e093667bfe20b6153bef2e2123",
+        "far.low.occlusion-off": "cd439672c39333dcf2ca4aab026677d0ecfc698e71128fd30534be5f797c68ca",
+        "far.low.occlusion-on": "cd439672c39333dcf2ca4aab026677d0ecfc698e71128fd30534be5f797c68ca",
+        "ground-boxes.high.occlusion-off": "1a31e0fefe96c4f9d97264d0f5e5ffe914122913adda600a585ca8468c764d2a",
+        "ground-boxes.high.occlusion-on": "1a31e0fefe96c4f9d97264d0f5e5ffe914122913adda600a585ca8468c764d2a",
+        "ground-boxes.low.occlusion-off": "208a4ba7580db17b8a114766918fbec69890c2fef191023d6ba0eef9ab24efd5",
+        "ground-boxes.low.occlusion-on": "208a4ba7580db17b8a114766918fbec69890c2fef191023d6ba0eef9ab24efd5",
+        "mirrored.behind.occlusion-off": "09e04ee0901fd922b9194fc8409069cda5ba8e7c78c2e7e9e1ba44eb36ed1325",
+        "mirrored.behind.occlusion-on": "09e04ee0901fd922b9194fc8409069cda5ba8e7c78c2e7e9e1ba44eb36ed1325",
+        "mirrored.front.occlusion-off": "2449ca40597022145a862148f82c4c5987a1452e0b93e2c562e6e23c708e72ad",
+        "mirrored.front.occlusion-on": "2449ca40597022145a862148f82c4c5987a1452e0b93e2c562e6e23c708e72ad"
+      },
+      "recorded": "2026-12-04"
+    },
+    "nvidia-blackwell": {
+      "adapter": {
+        "architecture": "blackwell",
+        "description": "",
+        "device": "",
+        "vendor": "nvidia"
+      },
+      "chrome": "158.0.0.0",
+      "note": "first set, recorded from the tree that pins today's picture",
+      "pictures": {
+        "clusters.over.occlusion-off": "4912c7d1a3c8f0a3fc8887b363fcb48dd97ac6e4a750ffeb8142fb1d4dfed731",
+        "clusters.over.occlusion-on": "4912c7d1a3c8f0a3fc8887b363fcb48dd97ac6e4a750ffeb8142fb1d4dfed731",
+        "clusters.wall.occlusion-off": "eec2fb9f93562f57f1f6add56bde36d91c8f5df778c28150baa12e7012863a89",
+        "clusters.wall.occlusion-on": "eec2fb9f93562f57f1f6add56bde36d91c8f5df778c28150baa12e7012863a89",
+        "double-sided.behind.occlusion-off": "b4d62c4a2bf0cafb1127859ecf4bd1c514fe40c870d7b49deb3ff705ae012c1f",
+        "double-sided.behind.occlusion-on": "b4d62c4a2bf0cafb1127859ecf4bd1c514fe40c870d7b49deb3ff705ae012c1f",
+        "double-sided.front.occlusion-off": "9d9ca0f22687549e50654791ff42d2974e9c5fcc6f66811c4fa7672ba01d2efd",
+        "double-sided.front.occlusion-on": "9d9ca0f22687549e50654791ff42d2974e9c5fcc6f66811c4fa7672ba01d2efd",
+        "far.high.occlusion-off": "dfeeba69fbcd3e18c94322dda269851295b20e9603e54a3ad74cbf8e9427ec85",
+        "far.high.occlusion-on": "dfeeba69fbcd3e18c94322dda269851295b20e9603e54a3ad74cbf8e9427ec85",
+        "far.low.occlusion-off": "4f8da82a803162b1a6b23751c22c551d05798e67467a8e8bf536c4104934afb2",
+        "far.low.occlusion-on": "4f8da82a803162b1a6b23751c22c551d05798e67467a8e8bf536c4104934afb2",
+        "ground-boxes.high.occlusion-off": "746a1c288d2dedd1ad5ce2e4d53d29914beaa497b60291d5f2d73f343fd77cb2",
+        "ground-boxes.high.occlusion-on": "746a1c288d2dedd1ad5ce2e4d53d29914beaa497b60291d5f2d73f343fd77cb2",
+        "ground-boxes.low.occlusion-off": "bbe6c6f1a455756b6faa7dc0cea65aec92e6af855190dafa9c35db79810bf907",
+        "ground-boxes.low.occlusion-on": "bbe6c6f1a455756b6faa7dc0cea65aec92e6af855190dafa9c35db79810bf907",
+        "mirrored.behind.occlusion-off": "e5a2c8e5cc32b61ae0eb23b28e53ecd7937985c2f6bec72072e9f7a58f593ecd",
+        "mirrored.behind.occlusion-on": "e5a2c8e5cc32b61ae0eb23b28e53ecd7937985c2f6bec72072e9f7a58f593ecd",
+        "mirrored.front.occlusion-off": "b81bc070a5a09ac9a107c768bc935cea5b3647907fd952714591bc8e9c67e9e7",
+        "mirrored.front.occlusion-on": "b81bc070a5a09ac9a107c768bc935cea5b3647907fd952714591bc8e9c67e9e7"
+      },
+      "recorded": "2026-12-04"
+    }
+  },
+  "size": [
+    256,
+    144
+  ],
+  "text": {
+    "flat": "38ac2d22cf5347dbc5d491426aba1afca0453bd08e2ca1fb24e979d8e40910f2",
+    "frame": "458c2beb9d098bfaaafdfc80b750c43de4d4b01c28a38dea9a3d03822e031b68",
+    "outputTransform": "23d71f92045913b31f8381e788f248861e09ced21b2f8645b2abf3dfefe05885",
+    "shade": "3c48281d154cfccd91ac131cef764000fe9476794ec10fbac891c79f52d9dcc3"
+  }
+}

@@ -27,7 +27,8 @@ export function section(text, name) {
   if (at < 0) throw new Error(`scene.wgsl has no section "${name}"`);
   const from = at + marker.length;
   const next = text.indexOf('\n// #section ', from);
-  return text.slice(from, next < 0 ? text.length : next + 1);
+  const body = text.slice(from, next < 0 ? text.length : next + 1);
+  return name === 'shade' && isBroken('pin-shade-text-changed') ? `${body} ` : body; // planted break: one space more in the shade section (the pinned text hashes)
 }
 
 /** The pool pages as storage bindings 0..pages-1 and `poolWord(page, i)`. */

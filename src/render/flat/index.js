@@ -30,8 +30,12 @@
 //          pass: 'only' | 'first' | 'second', draws: { lists, args, listCap } }
 
 import { composeShader } from '../../core/shadertext.js';
+import { isBroken } from '../../core/testhooks.js';
 
 const SECTIONS = ['types', 'frame', 'shade', 'pool', 'pull', 'bindings', 'vertex'];
+
+/** The clear colour, one 8-bit level off in every channel (planted break of the pinned pictures). */
+const oneLevelOff = (c) => ({ r: c.r < 0.5 ? c.r + 1 / 255 : c.r - 1 / 255, g: c.g < 0.5 ? c.g + 1 / 255 : c.g - 1 / 255, b: c.b < 0.5 ? c.b + 1 / 255 : c.b - 1 / 255, a: c.a });
 
 export function createFlatRenderer() {
   let ctx = null;
@@ -90,7 +94,7 @@ export function createFlatRenderer() {
         view: f.colorView,
         // the first pass of two does not resolve: the colour stays in the multisampled texture for the second
         resolveTarget: first ? undefined : (f.resolveView || undefined),
-        clearValue: f.clearColour,
+        clearValue: isBroken('pin-clear-one-level') ? oneLevelOff(f.clearColour) : f.clearColour, // planted break: the background is one level off
         loadOp: second ? 'load' : 'clear',
         storeOp: first || !f.resolveView ? 'store' : 'discard',
       }],
