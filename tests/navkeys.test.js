@@ -319,8 +319,8 @@ export const tests = [
     },
   },
   {
-    name: "navkeys: the numpad keys go to Blender's views whatever the axis preset is (the preset changes labels only)",
-    break: 'view-keys-follow-preset',
+    name: "navkeys: each numpad key looks along the expected glTF direction under every axis preset (Front -z, Right -x, Top -y, and the Ctrl opposites)",
+    break: 'numpad-front-back-swapped',
     rule: async (ctx) => {
       const r = rig();
       try {
@@ -336,10 +336,6 @@ export const tests = [
             near3(ctx, r.camera.forward, f, 1e-12, `${preset}: ${ctrlKey ? 'Ctrl+' : ''}${code} is Blender's ${name} view (it looks along ${f})`);
           }
         }
-        // That preset's own Front looks along +X, which is glTF's +z: the key does not go there
-        r.settings.set('zup-xfwd-lh');
-        r.press('Numpad1');
-        near3(ctx, r.camera.forward, [0, 0, -1], 1e-12, "Z-up X-forward chosen: Numpad 1 still looks along Blender's +Y (glTF -z), not along the preset's +X");
       } finally { r.done(); }
     },
   },

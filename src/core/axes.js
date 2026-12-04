@@ -23,19 +23,18 @@
 //   preset   up   how its axes are made from glTF's (x, y, z)           handed   its front view looks along
 //   blender  Z    X = x,  Y = -z, Z = y   (-Y is forward)               right    +Y
 //   maya     Y    X = x,  Y = y,  Z = z   (+Z toward the viewer)        right    -Z
-//   zup-xfwd-lh   Z    X = z,  Y = -x, Z = y   (X forward, Y to the right)   left     +X
+//   zup-xfwd-lh   Z    X = x,  Y = z,  Z = y   (a file's front faces +Y)    left     -Y
 //   gltf     Y    X = x,  Y = y,  Z = z   (+Z toward the viewer)        right    -Z
 //
-// The front of a file faces +Z in glTF. Blender's front faces -Y, so Y = -z; the third preset's faces +X, so X = z, and a character that faces +X
-// has +Y on its right, which is glTF's -x, so Y = -x: that sign makes the system left-handed, as that convention is.
+// The front of a file faces +Z in glTF. Blender's front faces -Y, so Y = -z; the third preset's faces +Y (Y = z), and swapping y and z is a
+// reflection, so that system is left-handed, as the convention it is modelled on is.
 //
-// OPEN QUESTION (the zup-xfwd-lh row, unverified): that row of the table is the owner's literal "X forward, Y right, Z up". It could not be checked against
-// the engine's own tools (a documentation page did not state the glTF importer's axis mapping). From memory, not from a source: such an engine's glTF importer
-// may map a file's axes as X = x, Y = z, Z = y, so the same file would face +Y there, not +X as this row says. The chooser therefore calls the
-// preset "Z up, X forward (left-handed, unverified)". If the importer's mapping is wanted instead, only this row, its `views` and its test lines change. The owner is to check.
+// SOURCE OF THE ZUP-XFWD-LH ROW: it follows the glTF importer of the engine this preset is modelled on, as read from that importer's source (not run
+// live): a glTF vector (x, y, z) arrives as (x, z, y), so its X = glTF x, its Y = glTF z, its Z = glTF y. That engine counts in centimetres (glTF metres
+// x 100 with its default scale); this table shows metres for every preset. A Blender file exported with "+Y up" arrives there as Blender (x, y, z) -> (x, -y, z).
 //
 // The views are named by what each preset calls them: Blender's Front looks along +Y (the camera is at the front of the thing), the third preset's
-// Front looks along +X. `viewIdFor` finds the view of `VIEWS` (src/core/camera.js, which names the physical views) that a preset's name
+// Front looks along -Y (the camera is at the front of a file, which faces +Y). `viewIdFor` finds the view of `VIEWS` (src/core/camera.js, which names the physical views) that a preset's name
 // stands for. The view keys do NOT use it for the preset chosen: the numpad always goes to Blender's views (the lead's decision), and only
 // the names in the widget's screen-reader text and the Help follow the preset.
 //
@@ -66,9 +65,9 @@ const PRESET_TABLE = [
     views: { front: ['Front', '-Z'], back: ['Back', '+Z'], right: ['Side', '-X'], left: ['Left side', '+X'], top: ['Top', '-Y'], bottom: ['Bottom', '+Y'] },
   },
   {
-    id: 'zup-xfwd-lh', label: 'Z up, X forward (left-handed, unverified)', up: 'Z', text: 'Z up, X forward, Y right (left-handed, unverified)',
-    axes: [['X', 2, 1], ['Y', 0, -1], ['Z', 1, 1]],
-    views: { front: ['Front', '+X'], back: ['Back', '-X'], right: ['Right', '-Y'], left: ['Left', '+Y'], top: ['Top', '-Z'], bottom: ['Bottom', '+Z'] },
+    id: 'zup-xfwd-lh', label: 'Z up, X forward (left-handed)', up: 'Z', text: 'Z up, X forward, Y right (left-handed)',
+    axes: [['X', 0, 1], ['Y', 2, 1], ['Z', 1, 1]],
+    views: { front: ['Front', '-Y'], back: ['Back', '+Y'], right: ['Right', '-X'], left: ['Left', '+X'], top: ['Top', '-Z'], bottom: ['Bottom', '+Z'] },
   },
   {
     id: 'gltf', label: 'glTF (Y up, right-handed)', up: 'Y', text: 'glTF: Y up, +Z toward the viewer',
@@ -158,7 +157,7 @@ function viewLookingAlong(dir) {
 
 /**
  * The view of `VIEWS` that the preset calls `role` ('front', 'back', 'right', 'left', 'top', 'bottom'). In Blender and Maya the front is `'front'`; in
- * the Z-up, X-forward preset, whose Front looks along +X (the +Z of glTF), it is `'back'`. (The view keys always ask for Blender's.)
+ * the Z-up, X-forward preset it is `'front'` too (its Front looks along -Y, glTF's -z). (The view keys always ask for Blender's.)
  */
 export function viewIdFor(preset, role) {
   const p = presetOf(preset);

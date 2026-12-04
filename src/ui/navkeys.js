@@ -143,8 +143,9 @@ export function registerNavKeys(keys, ctx) {
   };
 
   const show = (id) => inOrbit(() => { frame().flycam.viewFrom(id); wake(); });
-  // always Blender's views; the preset is read only by the planted break, which brings back the keys that followed the preset's names
-  for (const role of VIEW_ROLES) on(`view.${role}`, take(() => show(viewIdFor(isBroken('view-keys-follow-preset') ? settings().get() : 'blender', role))));
+  // always Blender's views, whatever the preset (every preset names the same physical views); planted break: Front and Back are exchanged
+  const swapped = { front: 'back', back: 'front' };
+  for (const role of VIEW_ROLES) on(`view.${role}`, take(() => show(viewIdFor('blender', isBroken('numpad-front-back-swapped') && swapped[role] ? swapped[role] : role))));
   on('view.show', take((d) => { if (Object.hasOwn(VIEWS, d.id)) show(d.id); }));
 
   on('view.flip', take(() => inOrbit(() => {

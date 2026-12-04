@@ -62,7 +62,7 @@ The widget at the top right (not in a still) shows the three axes as the camera 
 |---|---|---|
 | Blender (the default) | Z | X right, Y into the picture from the front, so -Y is forward |
 | Maya | Y | +Z toward the viewer |
-| Z up, X forward (left-handed, unverified) | Z | X forward, Y to the right (a left-handed system, a convention used by some game engines); not yet checked against any engine's own tools |
+| Z up, X forward (left-handed) | Z | X = glTF x, Y = glTF z, Z = glTF y (a left-handed system, as in the glTF importer of a game engine, read from its source and not yet tested live); a file's front faces +Y |
 | glTF | Y | +Z toward the viewer |
 
 The preset changes only labels: the widget, the names of the views the widget reads out, the order of an object's size in the Info tab, and later the differences the measure shows. The picture and the file never change. The keys do not follow the labels: the numpad always goes to Blender's views (Numpad 1 is the view Blender calls Front), whatever the preset. The choice is remembered by the browser. The list can be stepped through with the arrow keys; Enter or Esc gives the focus back to the page.

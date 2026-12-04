@@ -15,7 +15,7 @@
 // The axis presets (src/core/axes.js) and the axis widget (src/ui/axis.js): what each preset calls the axes, that the Z-up, X-forward system is left-handed,
 // that the setting is remembered, and that the widget draws the camera's own axes, named by the preset, with a click, a drag and the keyboard
 // reaching what they should. The numbers in the expected values are worked out by hand from what each program says about its axes
-// (Blender: Z up, an object's front faces -Y; Z-up X-forward: Z up, X forward, Y right; Maya and glTF: Y up, +Z toward the viewer), not read from the table.
+// (Blender: Z up, an object's front faces -Y; Z-up X-forward: Z up, glTF's x, z, y as X, Y, Z; Maya and glTF: Y up, +Z toward the viewer), not read from the table.
 
 import { makeFrame, openBytes } from './lib/engine.js';
 import { GlbWriter } from './lib/glbwriter.js';
@@ -38,11 +38,11 @@ export const tests = [
     break: 'axis-preset-handedness',
     rule: async (ctx) => {
       ctx.eq(PRESET_IDS.join(), 'blender,maya,zup-xfwd-lh,gltf', 'the presets, in the order of the chooser');
-      // glTF's x, y, z counted upwards, as each preset names them (the zup-xfwd-lh row is the owner's literal answer and is not verified against the engine's own tools: see axes.js)
+      // glTF's x, y, z counted upwards, as each preset names them (the zup-xfwd-lh row follows that engine's glTF importer as read from its source, not tested live: see axes.js)
       const names = {
         blender: ['+X', '+Z', '-Y'], // up (glTF y) is Z, and the front of a file (glTF +z) is -Y
         maya: ['+X', '+Y', '+Z'],
-        'zup-xfwd-lh': ['-Y', '+Z', '+X'], // up is Z, the front of a file is X (forward), and what is to the right of that is glTF's -x
+        'zup-xfwd-lh': ['+X', '+Z', '+Y'], // up is Z, glTF's x is X, and the front of a file (glTF +z) is +Y
         gltf: ['+X', '+Y', '+Z'],
       };
       for (const [preset, want] of Object.entries(names)) {
@@ -53,21 +53,24 @@ export const tests = [
       // a shown difference of (1, 2, 3) in glTF's axes, and the size of a box 1 x 2 x 3
       ctx.eq(toPreset('blender', [1, 2, 3]).join(), '1,-3,2', 'Blender: X = x, Y = -z, Z = y');
       ctx.eq(toPreset('maya', [1, 2, 3]).join(), '1,2,3', 'Maya: the axes of glTF');
-      ctx.eq(toPreset('zup-xfwd-lh', [1, 2, 3]).join(), '3,-1,2', 'Z-up X-forward: X = z, Y = -x, Z = y');
+      ctx.eq(toPreset('zup-xfwd-lh', [1, 2, 3]).join(), '1,3,2', 'Z-up X-forward: X = x, Y = z, Z = y');
       ctx.eq(toPreset('gltf', [1, 2, 3]).join(), '1,2,3', 'glTF: its own axes');
       ctx.eq(sizeInPreset('blender', [1, 2, 3]).join(), '1,3,2', 'the size of the box in Blender is width, depth, height');
-      ctx.eq(sizeInPreset('zup-xfwd-lh', [1, 2, 3]).join(), '3,1,2', 'the size of the box in the Z-up X-forward is depth, width, height');
+      ctx.eq(sizeInPreset('zup-xfwd-lh', [1, 2, 3]).join(), '1,3,2', 'the size of the box in the Z-up X-forward is width, depth, height');
       ctx.eq(Object.is(toPreset('blender', [0, 0, 0])[1], -0), false, 'no minus zero in a shown difference');
-      // the handedness: an object whose front faces +Z (glTF) has its right hand at glTF's -x; Y counts to the right in the Z-up X-forward and X in Blender (where -Y is forward)
-      ctx.eq(toPreset('zup-xfwd-lh', [-1, 0, 0])[1], 1, 'Z-up X-forward: what is on the right of a file\'s front is +Y');
+      // a known vector: the direction the front of a file faces (glTF +z) is +Y in the Z-up X-forward and -Y in Blender; a Blender file exported "+Y up" arrives there as (x, -y, z)
+      ctx.eq(toPreset('zup-xfwd-lh', [0, 0, 1]).join(), '0,1,0', 'Z-up X-forward: the front of a file faces +Y');
+      ctx.eq(toPreset('zup-xfwd-lh', [0, 1, 0]).join(), '0,0,1', 'Z-up X-forward: glTF up is +Z');
+      ctx.eq(toPreset('zup-xfwd-lh', [1, 0, 0]).join(), '1,0,0', 'Z-up X-forward: glTF x is X');
+      // the handedness: the Z-up X-forward preset swaps y and z of glTF (a reflection), so X cross Y points against Z; the others do not
       ctx.eq(toPreset('blender', [-1, 0, 0])[0], -1, 'Blender: the same place is -X (the front of the file looks at you, so its right is on your left)');
       for (const preset of PRESET_IDS) ctx.eq(isLeftHanded(preset), preset === 'zup-xfwd-lh', `${preset}: left-handed only for the Z-up, X-forward preset`);
       // the views are named by what each preset calls them; the key "front" goes to the view the preset calls Front
       ctx.eq(['front', 'back', 'right', 'left', 'top', 'bottom'].map((r) => viewIdFor('blender', r)).join(), 'front,back,right,left,top,bottom', 'Blender: the physical views of the camera core');
-      ctx.eq(['front', 'back', 'right', 'left', 'top', 'bottom'].map((r) => viewIdFor('zup-xfwd-lh', r)).join(), 'back,front,left,right,top,bottom', 'Z-up X-forward: Front looks along +X, which is the Back of glTF; Right looks along -Y, which is glTF\'s +x');
+      ctx.eq(['front', 'back', 'right', 'left', 'top', 'bottom'].map((r) => viewIdFor('zup-xfwd-lh', r)).join(), 'front,back,right,left,top,bottom', 'Z-up X-forward: Front looks along -Y (glTF -z), Right along -X (glTF -x)');
       ctx.eq(viewName('maya', 'right').name, 'Side', 'Maya calls the view from +X its Side');
       ctx.eq(viewName('blender', 'top').along, '-Z', 'Blender: Top looks along -Z');
-      ctx.eq(viewName('zup-xfwd-lh', 'back').name, 'Front', 'Z-up X-forward: the glTF back view is its Front');
+      ctx.eq(viewName('zup-xfwd-lh', 'front').along, '-Y', 'Z-up X-forward: Front looks along -Y');
       await ctx.throws(() => axisLabel('blender', 'w'), 'a glTF axis that is not x, y or z throws');
       await ctx.throws(() => toPreset('nope', [1, 2, 3]), 'a preset that is not in the table throws');
     },
@@ -118,7 +121,7 @@ export const tests = [
         // the ends in glTF's axes, worked out by hand for each preset (an axis end is the unit vector that the preset's name points along)
         const dirs = {
           blender: { '+X': [1, 0, 0], '+Y': [0, 0, -1], '+Z': [0, 1, 0] },
-          'zup-xfwd-lh': { '+X': [0, 0, 1], '+Y': [-1, 0, 0], '+Z': [0, 1, 0] },
+          'zup-xfwd-lh': { '+X': [1, 0, 0], '+Y': [0, 0, 1], '+Z': [0, 1, 0] },
         };
         const poses = [
           { yaw: 0, pitch: 0 }, { yaw: 0.7, pitch: -0.5 }, { yaw: -2.2, pitch: 0.9 },
@@ -157,7 +160,7 @@ export const tests = [
         ctx.assert(/Positive Z axis: show the Top view, looking along -Z/.test(aria('+Z')), `Blender +Z: ${aria('+Z')}`);
         ctx.assert(/Negative Y axis: show the Front view, looking along \+Y/.test(aria('-Y')), `Blender -Y: ${aria('-Y')}`);
         settings.set('zup-xfwd-lh');
-        ctx.assert(/Positive X axis: show the Back view, looking along -X/.test(aria('+X')), `Z-up X-forward +X (the camera goes to the +X end and looks along -X, which the preset calls Back): ${aria('+X')}`);
+        ctx.assert(/Positive X axis: show the Right view, looking along -X/.test(aria('+X')), `Z-up X-forward +X (the camera goes to the +X end and looks along -X, which the preset calls Right): ${aria('+X')}`);
         ctx.eq(host.querySelector('select').value, 'zup-xfwd-lh', 'the chooser shows the setting');
         // every end can be reached with the keyboard and has a name
         const stops = [...host.querySelectorAll('[data-axis]')];
@@ -203,9 +206,9 @@ export const tests = [
         ctx.eq(heard.join(' | '), 'show top | show front | show right | show left | show back | show bottom', 'a click on each end of Blender\'s axes asks for the view from that end');
         heard.length = 0;
         settings.set('zup-xfwd-lh');
-        click('+X'); // the preset's X is forward, the glTF +z: the camera at +z looks along -z, the front of glTF
-        click('+Y'); // the preset's Y is glTF's -x: the camera there looks along +x, glTF's left
-        ctx.eq(heard.join(' | '), 'show front | show left', 'in the Z-up X-forward the same ends are other axes of the file, and the views follow the axes');
+        click('+X'); // the preset's X is glTF's x: the camera at +x looks along -x, glTF's right
+        click('+Y'); // the preset's Y is glTF's +z: the camera there looks along -z, glTF's front
+        ctx.eq(heard.join(' | '), 'show right | show front', 'in the Z-up X-forward the same ends are other axes of the file, and the views follow the axes');
         heard.length = 0;
         click('+Z', 3);
         ctx.eq(heard.join(' | '), 'show top', 'a press that moves 3 px is still a click');
@@ -233,7 +236,7 @@ export const tests = [
         end('+Y').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
         end('-Z').dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
         end('-Z').dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
-        ctx.eq(heard.join(' | '), 'show left | show bottom', 'Enter and Space on a focused end look along it; another key does not');
+        ctx.eq(heard.join(' | '), 'show front | show bottom', 'Enter and Space on a focused end look along it; another key does not');
         // the chooser
         const chooser = host.querySelector('select');
         ctx.eq([...chooser.options].map((o) => o.value).join(), 'blender,maya,zup-xfwd-lh,gltf', 'the chooser lists the presets');
@@ -268,7 +271,7 @@ export const tests = [
         const size = () => { const dts = [...host.querySelectorAll('dl dt')]; const i = dts.findIndex((d) => d.textContent === 'Size'); return host.querySelectorAll('dl dd')[i].textContent; };
         ctx.eq(size(), '1 x 3 x 2 m', 'Blender: X, then Y (the depth, glTF z), then Z (the height, glTF y)');
         settings.set('zup-xfwd-lh');
-        ctx.eq(size(), '3 x 1 x 2 m', 'Z-up X-forward: X (forward, glTF z), Y (glTF x), Z (up)');
+        ctx.eq(size(), '1 x 3 x 2 m', 'Z-up X-forward: X (glTF x), Y (glTF z), Z (up)');
         settings.set('maya');
         ctx.eq(size(), '1 x 2 x 3 m', 'Maya: the axes of glTF');
       } finally {
@@ -319,7 +322,7 @@ export const tests = [
         chooser.focus();
         chooser.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
         ctx.assert(document.activeElement === chooser, 'an arrow key alone does not');
-        ctx.eq([...chooser.options].map((o) => o.textContent).join(', '), 'Blender (Z up, right-handed), Maya (Y up, right-handed), Z up, X forward (left-handed, unverified), glTF (Y up, right-handed)', 'the chooser calls the the Z-up X-forward preset unverified');
+        ctx.eq([...chooser.options].map((o) => o.textContent).join(', '), 'Blender (Z up, right-handed), Maya (Y up, right-handed), Z up, X forward (left-handed), glTF (Y up, right-handed)', 'the chooser lists the Z-up X-forward preset without "unverified"');
       } finally {
         widget.dispose();
         host.remove();
