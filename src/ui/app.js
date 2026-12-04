@@ -44,6 +44,8 @@ import { mountAxis } from './axis.js';
 import { mountMeasure } from './measure.js';
 import { registerNavKeys } from './navkeys.js';
 import { createHooks, createPanelContext } from './panelcontext.js';
+import { createPicker } from '../core/pick.js';
+import { createSelection } from '../core/selection.js';
 import { wireTabs } from './tabs.js';
 import { createFrameTimer } from './frametimer.js';
 import { wireCameraList } from './cameralist.js';
@@ -402,6 +404,10 @@ async function start() {
   keys.on('panel.measure', () => measure.toggle());
   // what every panel module is given; the picker and the selection are put in the context here when the page has them
   const panelContext = createPanelContext({ frame, keys, input: app.input, modeBar, panels: { tree, side, measure }, hooks });
+  panelContext.selection = createSelection(frame);
+  // the picker compiles in the background; panels see null until it is ready (x, y in target pixels: offsetX * canvas.width / rect.width)
+  createPicker(frame, { timing: gpu.timestamps ? new TimestampRing(gpu.device, ['picker.cull', 'picker.draw']) : null })
+    .then((picker) => { panelContext.picker = picker; }, (e) => addNotice(`Picking is not available: ${e.message}`));
   mountTree($('treeBody'), panelContext);
   mountInfo($('info'), panelContext);
   mountLookPanel($('look'), panelContext);
