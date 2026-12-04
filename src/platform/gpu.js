@@ -56,7 +56,13 @@ const WANTED_LIMITS = [
   'maxStorageBuffersInVertexStage', 'maxTextureDimension2D', 'maxComputeWorkgroupsPerDimension',
 ];
 
-const TEXEL_BYTES = { rgba8unorm: 4, bgra8unorm: 4, rgba8unorm_srgb: 4, 'rgba8unorm-srgb': 4, depth32float: 4, r32uint: 4, r32float: 4, rg32uint: 8, rgba16float: 8, rgba32float: 16 };
+// Bytes per texel of the formats the viewer makes (a format not listed counts 4). Multisampled colour counts every sample.
+const TEXEL_BYTES = {
+  r8unorm: 1, r8uint: 1, rg8unorm: 2, rgba8unorm: 4, rgba8snorm: 4, rgba8uint: 4, bgra8unorm: 4, rgba8unorm_srgb: 4, 'rgba8unorm-srgb': 4, 'bgra8unorm-srgb': 4,
+  r16float: 2, r16uint: 2, rg16float: 4, rgba16float: 8, rgba16uint: 8, rg11b10ufloat: 4, rgb10a2unorm: 4,
+  r32uint: 4, r32sint: 4, r32float: 4, rg32uint: 8, rg32float: 8, rgba32uint: 16, rgba32float: 16,
+  depth16unorm: 2, depth24plus: 4, 'depth24plus-stencil8': 4, depth32float: 4, 'depth32float-stencil8': 8,
+};
 
 /** Texels in all the mip levels of a texture of `w` x `h` (each level half the one before, at least 1 x 1). */
 function mipTexels(w, h, levels) {
@@ -172,21 +178,40 @@ export function passTimes(stamps, names, wrote) {
   return out;
 }
 
+/** Passes a ring can time at first; it grows (doubling) when a frame names more. */
+export const RING_START_PASSES = 64;
+/** Most queries one query set may hold on any WebGPU device. */
+const MAX_QUERIES = 4096;
+
 /**
  * GPU time per named pass. A ring of `slots` frames: results arrive a few frames late and
  * a frame whose slot is still being read is simply not timed. `latest[name]` is in ms, or
  * `null` for a pass the frame did not run (see `passTimes`).
+ *
+ * A pass is named on first use (`writes('lit shadow 2')`): any name, any number of them, two
+ * timestamps each. When a frame names more passes than the query set holds, the ones that do not
+ * fit are not timed in that frame and the set is made again, twice as big, at the start of the
+ * next frame in which no slot is still being read (a frame already encoded holds the old set).
+ * The names given to the constructor take the first places, in order.
+ *
+ * Growth waits for a moment when no slot is being read, so during long motion (every slot busy, frame after frame) the
+ * passes past the set's room stay untimed until the motion stops. That is accepted: the ring starts with room for
+ * `RING_START_PASSES` and the most that Lit with everything on names is about 17 passes, so growth is a safety net, not
+ * something a view mode depends on.
  */
 export class TimestampRing {
-  /** @param {GPUDevice} device @param {string[]} names pass names, two timestamps each */
-  constructor(device, names, slots = 3) {
+  /** @param {GPUDevice} device @param {string[]} [names] passes named in advance @param {number} [slots] frames in the ring */
+  constructor(device, names = [], slots = 3) {
     this.device = device;
-    this.names = names;
     this.slots = slots;
-    this.perSlot = names.length * 2;
-    this.querySet = device.createQuerySet({ type: 'timestamp', count: this.perSlot * slots });
-    this.resolveBuffer = device.createBuffer({ size: 256 * slots, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
-    this.read = Array.from({ length: slots }, () => device.createBuffer({ size: 256, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+    this.names = [];
+    this.index = new Map();
+    this.maxPasses = Math.floor(MAX_QUERIES / (2 * slots));
+    for (const n of names) this._indexOf(n);
+    this.capacity = 0;
+    this.grown = 0; // how many times the query set was made again
+    this.querySet = null;
+    this._make(Math.max(RING_START_PASSES, this.names.length));
     this.busy = new Array(slots).fill(false);
     this.wrote = Array.from({ length: slots }, () => new Set()); // the passes each slot's frame wrote
     this.slot = -1;
@@ -194,18 +219,52 @@ export class TimestampRing {
     this.latest = {};
   }
 
+  /** The place of a name; the next free one when it is new. */
+  _indexOf(name) {
+    let i = this.index.get(name);
+    if (i === undefined) { i = this.names.length; this.names.push(name); this.index.set(name, i); }
+    return i;
+  }
+
+  /** (Re)make the query set and its buffers for `passes` passes. */
+  _make(passes) {
+    const dev = this.device;
+    if (this.querySet) this._free();
+    this.capacity = Math.min(passes, this.maxPasses);
+    this.perSlot = this.capacity * 2;
+    this.slotBytes = Math.ceil((this.perSlot * 8) / 256) * 256; // a resolve lands on a multiple of 256
+    this.querySet = dev.createQuerySet({ type: 'timestamp', count: this.perSlot * this.slots });
+    this.resolveBuffer = dev.createBuffer({ size: this.slotBytes * this.slots, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    this.read = Array.from({ length: this.slots }, () => dev.createBuffer({ size: this.slotBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+  }
+
+  _free() {
+    this.querySet.destroy();
+    this.resolveBuffer.destroy();
+    for (const b of this.read) b.destroy();
+  }
+
   /** Start a frame. */
   begin() {
+    // names that did not fit last time: a bigger set, once nothing is reading the old one
+    if (this.names.length > this.capacity && this.capacity < this.maxPasses && !this.busy.some(Boolean) && !isBroken('timing-ring-fixed-size')) { // planted break: the ring never grows
+      let passes = this.capacity;
+      while (passes < this.names.length) passes *= 2;
+      this._make(passes);
+      this.grown++;
+    }
     this.slot = (this.slot + 1) % this.slots;
     this.active = !this.busy[this.slot];
     if (this.active) this.wrote[this.slot] = new Set();
   }
 
-  /** timestampWrites for a pass: which = 'begin', 'end' or 'both'. undefined when this frame is not timed. */
+  /** timestampWrites for a pass: which = 'begin', 'end' or 'both'. undefined when this frame is not timed, or the pass does not fit yet. */
   writes(name, which) {
     if (!this.active) return undefined;
+    const i = this._indexOf(name);
+    if (i >= this.capacity || (i >= 16 && isBroken('timing-ring-fixed-size'))) return undefined; // planted break: only the first 16 passes are timed, as before
     this.wrote[this.slot].add(name);
-    const base = this.slot * this.perSlot + this.names.indexOf(name) * 2;
+    const base = this.slot * this.perSlot + i * 2;
     const w = { querySet: this.querySet };
     if (which !== 'end') w.beginningOfPassWriteIndex = base;
     if (which !== 'begin') w.endOfPassWriteIndex = base + 1;
@@ -215,8 +274,8 @@ export class TimestampRing {
   /** Copy this frame's timestamps to a readable buffer. */
   resolve(encoder) {
     if (!this.active) return;
-    encoder.resolveQuerySet(this.querySet, this.slot * this.perSlot, this.perSlot, this.resolveBuffer, this.slot * 256);
-    encoder.copyBufferToBuffer(this.resolveBuffer, this.slot * 256, this.read[this.slot], 0, this.perSlot * 8);
+    encoder.resolveQuerySet(this.querySet, this.slot * this.perSlot, this.perSlot, this.resolveBuffer, this.slot * this.slotBytes);
+    encoder.copyBufferToBuffer(this.resolveBuffer, this.slot * this.slotBytes, this.read[this.slot], 0, this.perSlot * 8);
   }
 
   /** After the submit: read the slot back when the GPU is done. */
@@ -224,18 +283,19 @@ export class TimestampRing {
     if (!this.active) return;
     const slot = this.slot;
     const wrote = this.wrote[slot];
+    const buffer = this.read[slot];
+    const bytes = this.perSlot * 8;
+    const names = this.names.slice(0, this.capacity); // the names this slot has stamps for
     this.busy[slot] = true;
-    this.read[slot].mapAsync(GPUMapMode.READ, 0, this.perSlot * 8).then(() => {
-      const t = new BigUint64Array(this.read[slot].getMappedRange(0, this.perSlot * 8).slice(0));
-      this.read[slot].unmap();
-      Object.assign(this.latest, passTimes(t, this.names, wrote));
+    buffer.mapAsync(GPUMapMode.READ, 0, bytes).then(() => {
+      const t = new BigUint64Array(buffer.getMappedRange(0, bytes).slice(0));
+      buffer.unmap();
+      Object.assign(this.latest, passTimes(t, names, wrote));
       this.busy[slot] = false;
     }, () => { this.busy[slot] = false; });
   }
 
   dispose() {
-    this.querySet.destroy();
-    this.resolveBuffer.destroy();
-    for (const b of this.read) b.destroy();
+    this._free();
   }
 }

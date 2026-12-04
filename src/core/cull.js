@@ -40,18 +40,26 @@ import { Occlusion } from './occlusion.js';
 /** Workgroups per dimension of a dispatch that every WebGPU device allows. */
 export const MAX_DISPATCH = 65535;
 
+const NO_OPTIONS = Object.freeze({});
+
 export const BUCKETS = ['cull back, ccw front', 'cull back, cw front (mirrored)', 'no culling (double sided)'];
 
 export class Culler {
   /**
    * @param {GPUDevice} device
    * @param {{ scene: string, cull: string, occlusion?: string, pyramid?: string }} shaders WGSL texts
-   * @param {{ occlusion?: boolean, role?: string }} [options] occlusion: two-phase culling against a depth pyramid
-   *   (default true); role: 'probe' for the ground probe's culler (only a planted break looks at it)
+   * @param {{ occlusion?: boolean, role?: string, timingPrefix?: string }} [options] occlusion: two-phase culling against
+   *   a depth pyramid (default true); role: 'probe' for the ground probe's culler (only a planted break looks at it);
+   *   timingPrefix: put in front of the name of every pass this Culler times (`shadow0.` gives `shadow0.cull`), so that the
+   *   times of a Culler made through `makeCuller` never replace the view's. Every other key is an option of the Culler
+   *   (`this.options`): the frame sets the view's each frame from `renderer.cullOptions()`, and a made Culler gets the ones its
+   *   maker gave (`makeCuller(o)`, `setOptions`). The routing bit of the material buckets (job J7b) is one of them.
    */
-  constructor(device, shaders, { occlusion = true, role = 'view' } = {}) {
+  constructor(device, shaders, { occlusion = true, role = 'view', timingPrefix = '', ...options } = {}) {
     this.device = device;
     this.role = role;
+    this.timingPrefix = timingPrefix;
+    this.options = options;
     this.shaders = shaders;
     this.occ = occlusion ? new Occlusion(device, shaders) : null;
     this.numWork = 0;
@@ -86,6 +94,19 @@ export class Culler {
     const [flag, scan, compact] = await Promise.all([make('flag'), make('scan'), make('compact')]);
     this.pipelines = { flag, scan, compact };
     if (this.occ) await this.occ.init(scene, frameLayout);
+  }
+
+  /** The options for the frames that follow (replaces the ones before; none: `{}`). Read by `nextFlags`, so they act in the frame whose uniform is packed next. */
+  setOptions(options) { this.options = options || NO_OPTIONS; }
+
+  /** The timing the passes of this Culler write to: its own passes under their prefixed names (planted break: the view's names). */
+  _timing(timing) {
+    const prefix = isBroken('timing-names-collide') ? '' : this.timingPrefix;
+    if (!timing || !prefix) return timing;
+    if (!this._named || this._named.of !== timing || this._named.prefix !== prefix) {
+      this._named = { of: timing, prefix, timing: { writes: (name, which) => timing.writes(prefix + name, which) } };
+    }
+    return this._named.timing;
   }
 
   /** True when this frame culls in two phases: occlusion is on, a file is loaded and the pyramid exists. */
@@ -198,7 +219,7 @@ export class Culler {
 
   /** The depth pyramid, from the depth the first draw wrote. */
   buildPyramid(enc, timing = null) {
-    this.occ.pyramid.encode(enc, timing);
+    this.occ.pyramid.encode(enc, this._timing(timing));
   }
 
   /** Phase 2 (occlusion): every work item against the pyramid; the lists hold the ones that were not drawn in phase 1. */
@@ -220,7 +241,7 @@ export class Culler {
   _phase(enc, { scene, frameGroup, timing = null }, flagPipeline, groups, name) {
     const wgX = Math.min(this.numWorkgroups, this.dispatchWidth);
     const wgY = Math.ceil(this.numWorkgroups / this.dispatchWidth);
-    const writes = timing && timing.writes(name, 'both');
+    const writes = timing && this._timing(timing).writes(name, 'both');
     const pass = enc.beginComputePass({ label: `cull ${name}`, ...(writes ? { timestampWrites: writes } : {}) });
     pass.setBindGroup(0, scene.cullBindGroup());
     pass.setBindGroup(1, frameGroup);

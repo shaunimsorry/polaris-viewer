@@ -31,7 +31,7 @@ import { createFileWatcher, binReadMs, reloadFailureText } from './reloadfile.js
 import { handleLive, serverLive } from '../platform/live.js';
 import { saveHandle, loadHandle, allowRead } from '../platform/handlestore.js';
 import { createFrame, TIMED_PASSES } from '../core/frame.js';
-import { createFlatRenderer } from '../render/flat/index.js';
+import { createFlatRenderer, FLAT_WGSL } from '../render/flat/index.js';
 import { createFrameTimer } from './frametimer.js';
 import { wireCameraList } from './cameralist.js';
 import { renderGpuPanel, loadPreference } from './gpupanel.js';
@@ -306,7 +306,7 @@ async function start() {
   if (gpu.fallback) addNotice(gpu.warnings[0]);
   gpu.device.lost.then((info) => { showMessage('The GPU device was lost', [info.message || info.reason, 'Reload the page.'], true); });
 
-  const shaders = await loadShaders();
+  const shaders = await loadShaders([FLAT_WGSL]); // the core's files and those of each registered renderer
   const canvas = $('canvas');
   const { format, target, resize } = createCanvasTarget(canvas, gpu.device);
   const timing = gpu.timestamps ? new TimestampRing(gpu.device, TIMED_PASSES) : null;

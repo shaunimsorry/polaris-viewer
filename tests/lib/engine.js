@@ -17,25 +17,27 @@
 
 import { createFrame, createTextureTarget } from '../../src/core/frame.js';
 import { loadGlb } from '../../src/core/gltf.js';
-import { createFlatRenderer } from '../../src/render/flat/index.js';
+import { createFlatRenderer, FLAT_WGSL } from '../../src/render/flat/index.js';
 import { loadShaders } from '../../src/platform/shaders.js';
 import { trackDevice } from '../../src/platform/gpu.js';
 
 let shaderPromise = null;
-export const shaders = () => (shaderPromise ||= loadShaders());
+/** The WGSL texts: the core's and Flat's, fetched once; `rendererLists` (the lists other renderers export) fetch a set of their own. */
+export const shaders = (rendererLists = null) => (rendererLists ? loadShaders([FLAT_WGSL, ...rendererLists]) : (shaderPromise ||= loadShaders([FLAT_WGSL])));
 
 /**
  * A frame that draws into a `width` x `height` texture. Call `done()` when finished. `extra`: more options
- * for `createFrame` (a clock, a notice callback).
+ * for `createFrame` (a clock, a notice callback). `renderers`: more renderer factories, registered after Flat (which is
+ * the one shown); `wgsl`: the WGSL lists those renderers export.
  * @returns {Promise<{ frame: object, target: object, device: GPUDevice, shaders: object, done: () => void }>}
  */
-export async function makeFrame(ctx, { width = 160, height = 120, msaa = 4, sceneOptions = {}, device = null, occlusion = true, extra = {} } = {}) {
+export async function makeFrame(ctx, { width = 160, height = 120, msaa = 4, sceneOptions = {}, device = null, occlusion = true, extra = {}, renderers = {}, wgsl = null } = {}) {
   const dev = device || (await ctx.gpu()).device;
   const mem = trackDevice(dev);
-  const sh = await shaders();
+  const sh = await shaders(wgsl);
   const frame = await createFrame({
     device: dev, shaders: sh, format: 'rgba8unorm', msaa, mem, sceneOptions, occlusion, ...extra,
-    renderers: { flat: createFlatRenderer },
+    renderers: { flat: createFlatRenderer, ...renderers },
   });
   const target = createTextureTarget(dev, width, height);
   frame.setTarget(target);
@@ -43,6 +45,16 @@ export async function makeFrame(ctx, { width = 160, height = 120, msaa = 4, scen
     frame, target, device: dev, shaders: sh,
     done() { frame.dispose(); target.destroy(); },
   };
+}
+
+/**
+ * Show another view mode and wait until its picture is final: the switch is made by the frame `settled()` draws, then every frame the
+ * renderer still wants is drawn and the GPU has the last one. Resolves true when the mode is the one shown.
+ */
+export async function showMode(frame, name) {
+  const asked = frame.setViewMode(name);
+  await frame.settled();
+  return (await asked) && frame.viewMode === name;
 }
 
 /** Parse a GLB (bytes) with the reader and load it into the frame. */

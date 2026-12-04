@@ -23,14 +23,22 @@
 // both, draws what phase 2 found, resolves, and drops the depth. Without occlusion there is one
 // pass, 'only'. Each pass draws the lists of its phase (`frame.draws`).
 //
-// The Renderer interface (architecture note section 1):
-//   name, init(ctx), sceneChanged(), render(frame), progress(), dispose()
-// ctx:   { device, sceneLayout, frameLayout, colorFormat, depth: { format, compare }, msaa, shaders: { scene, flat }, pages }
-// frame: { encoder, colorView, resolveView, depthView, depthClear, clearColour, sceneGroup, frameGroup, culler, timing,
+// The renderer interface (view modes design, section 8.2; the frame calls the methods in this order):
+//   name, init(ctx), ready(), resize(w, h), setToggles(t), keepDepth(), prepare(f), render(f), finish(f), progress(), dispose()
+// plus `cullOptions()` (optional: options for the view's Culler, applied before each frame's uniform is packed; Flat has none) and
+// `sceneChanged({ structure })`, called on every renderer when a scene is loaded or swapped in: DEPRECATED, kept for tests/reload.test.js;
+// a renderer that needs to know listens to `ctx.on('swap')` instead.
+// ctx:   { device, sceneLayout, frameLayout, colorFormat, depth: { format, compare }, msaa, shaders: { scene, flat }, pages, ... }
+// f:     { encoder, colorView, resolveView, depthView, depthClear, clearColour, sceneGroup, frameGroup, culler, timing, keepDepth,
 //          pass: 'only' | 'first' | 'second', draws: { lists, args, listCap } }
+// Flat has no targets of its own, no toggles and nothing to do before or after its passes; it asks for the depth to be kept
+// only through `f.keepDepth`, which the frame sets when a pass after the renderer (or a post pass) reads the depth.
 
 import { composeShader } from '../../core/shadertext.js';
 import { isBroken } from '../../core/testhooks.js';
+
+/** This renderer's own WGSL files, `{ name: absolute URL }`, for `loadShaders`. */
+export const FLAT_WGSL = { flat: new URL('./flat.wgsl', import.meta.url).href };
 
 const SECTIONS = ['types', 'frame', 'shade', 'pool', 'pull', 'bindings', 'vertex'];
 
@@ -98,8 +106,8 @@ export function createFlatRenderer() {
         loadOp: second ? 'load' : 'clear',
         storeOp: first || !f.resolveView ? 'store' : 'discard',
       }],
-      // the depth of the first pass is read by the pyramid build and by the second pass
-      depthStencilAttachment: { view: f.depthView, depthClearValue: f.depthClear, depthLoadOp: second ? 'load' : 'clear', depthStoreOp: first ? 'store' : 'discard' },
+      // the depth of the first pass is read by the pyramid build and by the second pass; the last pass keeps it only when the frame asks
+      depthStencilAttachment: { view: f.depthView, depthClearValue: f.depthClear, depthLoadOp: second ? 'load' : 'clear', depthStoreOp: first || f.keepDepth ? 'store' : 'discard' },
       ...(timed ? { timestampWrites: timed } : {}),
     });
     if (f.culler.numWork > 0) {
@@ -118,8 +126,14 @@ export function createFlatRenderer() {
   return {
     name: 'flat',
     init,
+    ready: () => true, // its pipelines are compiled when `init` resolves
+    resize() {},
+    setToggles() {},
+    keepDepth: () => false,
     sceneChanged() {},
+    prepare() {},
     render,
+    finish() {},
     progress: () => 1, // a raster renderer is always complete
     dispose() { for (const phase of bucketBuffers) for (const b of phase) b.destroy(); bucketBuffers = []; groups = [null, null]; groupLists = [null, null]; },
   };
