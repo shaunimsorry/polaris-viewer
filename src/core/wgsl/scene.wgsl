@@ -119,7 +119,8 @@ fn fetchPosition(p: Prim, v: u32) -> vec3f {
 
 // #section attrs
 // Attribute rows (view-modes design 3.1). A primitive's Prim record keeps its 32 bytes; `fmt` bits 8..15 hold the
-// number of attributes it has other than POSITION and `attrSlot` the prims-table slot of its first attribute row
+// number of attributes it has other than POSITION, bits 16..20 a presence mask (NORMAL, TANGENT, TEXCOORD_0, TEXCOORD_1,
+// COLOR_0: the records of those that it has come first, in that order, then the others in file order) and `attrSlot` the prims-table slot of its first attribute row
 // (0xffffffff when there are none). A row is a slot of the prims table holding two 16-byte records, so attribute
 // i is record (i & 1) of slot attrSlot + (i >> 1). A record is four words:
 //   0  semantic (bits 0..7), set number (8..15), component type (16..18), normalized (19), components 1..4 (20..22)
@@ -134,32 +135,44 @@ const SEM_COLOR: u32 = 4u;
 const SEM_JOINTS: u32 = 5u;   // not packed yet (no job reads joints or weights); the ids are kept
 const SEM_WEIGHTS: u32 = 6u;
 const NO_ROW: u32 = 0xffffffffu;
+const MASK_NONE: u32 = 32u;
+const FMT_MASK_SHIFT: u32 = 16u;
+const FMT_TEST_TIGHT_FAST: u32 = 0x80000000u; // test-only bit of `fmt` (FMT_TEST_TIGHT in src/core/scene.js): set by a planted break, never in production
 
-/** Word k (0..3) of attribute record i of primitive p. */
-fn attrWord(p: Prim, i: u32, k: u32) -> u32 {
-  let s = p.attrSlot + (i >> 1u);
-  if ((i & 1u) == 0u) {
-    switch k {
-      case 0u: { return prims[s].pages; }
-      case 1u: { return prims[s].posBase; }
-      case 2u: { return prims[s].posStride; }
-      default: { return prims[s].idxByte; }
-    }
-  }
-  switch k {
-    case 0u: { return prims[s].count; }
-    case 1u: { return prims[s].fmt; }
-    case 2u: { return prims[s].attrSlot; }
-    default: { return prims[s].material; }
-  }
+/** Attribute record i of primitive p: its four words (see above). One read of the 32-byte slot that holds it. */
+fn attrRecord(p: Prim, i: u32) -> vec4u {
+  let r = prims[p.attrSlot + (i >> 1u)];
+  if ((i & 1u) == 0u) { return vec4u(r.pages, r.posBase, r.posStride, r.idxByte); }
+  return vec4u(r.count, r.fmt, r.attrSlot, r.material);
 }
 
-/** The record of attribute (sem, set) of primitive p, or NO_ROW. */
+/** The bit of the presence mask for attribute (sem, set), or MASK_NONE when it has none (it is then found by a scan). */
+fn maskBit(sem: u32, setNo: u32) -> u32 {
+  if (setNo == 0u) {
+    if (sem == SEM_NORMAL) { return 0u; }
+    if (sem == SEM_TANGENT) { return 1u; }
+    if (sem == SEM_TEXCOORD) { return 2u; }
+    if (sem == SEM_COLOR) { return 4u; }
+  } else if (setNo == 1u && sem == SEM_TEXCOORD) { return 3u; }
+  return MASK_NONE;
+}
+
+/**
+ * The record of attribute (sem, set) of primitive p, or NO_ROW. NORMAL, TANGENT, TEXCOORD_0, TEXCOORD_1 and COLOR_0 are
+ * in the presence mask (`fmt` bits 16..20) and come first in the records in that order, so their record is the number of
+ * mask bits below theirs: no scan. Any other attribute is looked for in the records after those.
+ */
 fn attrRow(p: Prim, sem: u32, setNo: u32) -> u32 {
+  let mask = (p.fmt >> FMT_MASK_SHIFT) & 31u;
+  let bit = maskBit(sem, setNo);
+  if (bit != MASK_NONE) {
+    if (((mask >> bit) & 1u) == 0u) { return NO_ROW; }
+    return countOneBits(mask & ((1u << bit) - 1u));
+  }
   let n = (p.fmt >> 8u) & 255u;
   let want = sem | (setNo << 8u);
-  for (var i = 0u; i < n; i++) {
-    if ((attrWord(p, i, 0u) & 0xffffu) == want) { return i; }
+  for (var i = countOneBits(mask); i < n; i++) {
+    if ((attrRecord(p, i).x & 0xffffu) == want) { return i; }
   }
   return NO_ROW;
 }
@@ -197,21 +210,47 @@ fn attrComponent(page: u32, b: u32, ct: u32, norm: bool) -> f32 {
   }
 }
 
-/** Attribute record `row` (from attrRow) of vertex v. Components the attribute does not have are 0, and 1 for w. */
-fn fetchAttrRow(p: Prim, row: u32, v: u32) -> vec4f {
-  let w0 = attrWord(p, row, 0u);
-  let page = attrWord(p, row, 1u);
-  let at = attrWord(p, row, 2u) + v * attrWord(p, row, 3u);
-  let ct = (w0 >> 16u) & 7u;
-  let norm = ((w0 >> 19u) & 1u) != 0u;
-  let n = (w0 >> 20u) & 7u;
+/**
+ * The value of attribute record `r` (see attrRecord) at vertex v, by the general path: any component type, normalized or not,
+ * any stride. Components the attribute does not have are 0, and 1 for w.
+ */
+fn fetchRecordGeneric(r: vec4u, v: u32) -> vec4f {
+  let ct = (r.x >> 16u) & 7u;
+  let norm = ((r.x >> 19u) & 1u) != 0u;
+  let n = (r.x >> 20u) & 7u;
+  let at = r.z + v * r.w;
   var size = 4u;
   if (ct == 1u || ct == 2u) { size = 1u; } else if (ct == 3u || ct == 4u) { size = 2u; }
   var o = vec4f(0.0, 0.0, 0.0, 1.0);
-  if (n > 0u) { o.x = attrComponent(page, at, ct, norm); }
-  if (n > 1u) { o.y = attrComponent(page, at + size, ct, norm); }
-  if (n > 2u) { o.z = attrComponent(page, at + 2u * size, ct, norm); }
-  if (n > 3u) { o.w = attrComponent(page, at + 3u * size, ct, norm); }
+  if (n > 0u) { o.x = attrComponent(r.y, at, ct, norm); }
+  if (n > 1u) { o.y = attrComponent(r.y, at + size, ct, norm); }
+  if (n > 2u) { o.z = attrComponent(r.y, at + 2u * size, ct, norm); }
+  if (n > 3u) { o.w = attrComponent(r.y, at + 3u * size, ct, norm); }
+  return o;
+}
+
+/** Attribute record `row` (from attrRow) of vertex v, by the general path (the tests compare it with the fast path). */
+fn fetchAttrRowGeneric(p: Prim, row: u32, v: u32) -> vec4f {
+  return fetchRecordGeneric(attrRecord(p, row), v);
+}
+
+/**
+ * Attribute record `row` (from attrRow) of vertex v. Float data at a 4-byte offset and stride (all that a glTF float accessor
+ * in the file can be; the load converts the rest to float) are read as words, with no component-type switch; everything else
+ * goes the general way. The same values.
+ */
+fn fetchAttrRow(p: Prim, row: u32, v: u32) -> vec4f {
+  let r = attrRecord(p, row);
+  if (((r.x >> 16u) & 7u) != 0u || ((r.z | r.w) & 3u) != 0u) { return fetchRecordGeneric(r, v); } // the record already read is passed on
+  let n = (r.x >> 20u) & 7u;
+  var stride = r.w;
+  if ((p.fmt & FMT_TEST_TIGHT_FAST) != 0u) { stride = n * 4u; }
+  let word = (r.z + v * stride) >> 2u;
+  var o = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (n > 0u) { o.x = bitcast<f32>(poolWord(r.y, word)); }
+  if (n > 1u) { o.y = bitcast<f32>(poolWord(r.y, word + 1u)); }
+  if (n > 2u) { o.z = bitcast<f32>(poolWord(r.y, word + 2u)); }
+  if (n > 3u) { o.w = bitcast<f32>(poolWord(r.y, word + 3u)); }
   return o;
 }
 

@@ -26,8 +26,9 @@
 //
 // Vertex attributes other than POSITION (normal, tangent, texture coordinates, colour, joints, weights) are read in
 // place the same way. The prims table holds, after the prim records, attribute rows: a prim record's `attrSlot` is
-// the slot of its first row and `fmt` bits 8..15 its attribute count; a row is a slot with two 16-byte records
-// (semantic and set, format, pool page, byte offset, byte stride). The layout is documented in the `attrs` section of
+// the slot of its first row, `fmt` bits 8..15 its attribute count and bits 16..20 the presence mask of the five common
+// attributes (whose records come first); a row is a slot with two 16-byte records (semantic and set, format, pool page,
+// byte offset, byte stride). The layout is documented in the `attrs` section of
 // src/core/wgsl/scene.wgsl, which reads it.
 
 import { GeometryPool } from './pool.js';
@@ -49,7 +50,14 @@ const SLICE = 64 * 1024 * 1024;
 const STREAM_SLICE = 32 * 1024 * 1024; // a BIN that is still being read goes up in pieces, each as soon as it is in
 const NO_ATTR = 0xffffffff;
 const MAX_ATTRS = 255; // `fmt` bits 8..15
+const FMT_TEST_TIGHT = 0x80000000; // test-only bit of `fmt` (FMT_TEST_TIGHT_FAST in scene.wgsl): set by a planted break, never in production
+const MASK_ORDER = ['1:0', '2:0', '3:0', '3:1', '4:0']; // NORMAL, TANGENT, TEXCOORD_0, TEXCOORD_1, COLOR_0: the bits 0..4 of the presence mask (`fmt` bits 16..20)
+/** The place of an attribute among the five of the presence mask (its bit), or MASK_ORDER.length for any other. */
+const maskRank = (a) => { const k = MASK_ORDER.indexOf(`${a.sem}:${a.set}`); return k < 0 ? MASK_ORDER.length : k; };
+const ATTRIBUTE_NAME = /^(NORMAL|TANGENT)$|^(TEXCOORD|COLOR)_(0|[1-9]\d*)$/; // the attributes that are read
 const SEMANTICS = { NORMAL: 1, TANGENT: 2, TEXCOORD: 3, COLOR: 4 }; // the ids of the `attrs` section (5 and 6 are kept for JOINTS and WEIGHTS: no job reads them yet)
+/** maskRank of an attribute by its glTF name (MASK_ORDER.length for a name that is not read). */
+const nameRank = (name) => { const m = ATTRIBUTE_NAME.exec(name); return m ? maskRank({ sem: SEMANTICS[m[1] || m[2]], set: m[3] === undefined ? 0 : Number(m[3]) }) : MASK_ORDER.length; };
 const SKIN_NOTE = 'JOINTS_n and WEIGHTS_n attributes are not read (no skinning yet)';
 // glTF component type -> the code of an attribute record (0 float, 1 u8, 2 s8, 3 u16, 4 s16, 5 u32)
 const COMPONENT_CODE = { 5126: 0, 5121: 1, 5120: 2, 5123: 3, 5122: 4, 5125: 5 };
@@ -411,7 +419,10 @@ export class Scene {
       u[at + 2] = posStride;
       u[at + 3] = idxByte;
       u[at + 4] = p.count;
-      u[at + 5] = kind | (p.mode << 2) | (p.attrs.length << 8);
+      let mask = 0;
+      for (const a of p.attrs) { const k = MASK_ORDER.indexOf(`${a.sem}:${a.set}`); if (k >= 0) mask |= 1 << k; }
+      if (isBroken('attr-mask-mismatch')) mask &= ~4; // planted break: the mask does not have TEXCOORD_0
+      u[at + 5] = (kind | (p.mode << 2) | (p.attrs.length << 8) | (mask << 16) | (isBroken('attr-fastpath-stride') ? FMT_TEST_TIGHT : 0)) >>> 0; // planted break: the fast path takes every float attribute to be tightly packed
       u[at + 6] = p.attrs.length > 0 ? rowSlot : NO_ATTR;
       u[at + 7] = p.material;
       p.slot = primSlot0 + s;
@@ -603,13 +614,19 @@ export class Scene {
   _planAttributes(model, bin, p, inBin, skipped, where, converted) {
     const out = [];
     const drop = (text) => { if (!isBroken('attr-drop-silent')) skipped.push(text); }; // planted break: attributes are left out without a word
-    for (const name of Object.keys(p.attributes)) {
+    // the five attributes of the presence mask come first, in the order of MASK_ORDER (so do their records), the others after them in the file's order: a
+    // primitive that lists more than MAX_ATTRS attributes loses the last of the others, never NORMAL
+    const names = Object.keys(p.attributes);
+    // planted breaks: the records stay in the file's order while the mask still says where they are (order-unsorted); the cap is applied in the
+    // file's order, so NORMAL is dropped when 255 other attributes are listed before it, and what is kept is sorted after (cap-before-sort)
+    if (!isBroken('attr-order-unsorted') && !isBroken('attr-cap-before-sort')) names.sort((x, y) => nameRank(x) - nameRank(y)); // Array.prototype.sort is stable
+    for (const name of names) {
       if (name === 'POSITION') continue;
       if (/^(JOINTS|WEIGHTS)_(0|[1-9]\d*)$/.test(name)) { // one note for the file, however many primitives have them
         if (!skipped.includes(SKIN_NOTE)) drop(SKIN_NOTE);
         continue;
       }
-      const m = /^(NORMAL|TANGENT)$|^(TEXCOORD|COLOR)_(0|[1-9]\d*)$/.exec(name);
+      const m = ATTRIBUTE_NAME.exec(name);
       if (!m) { drop(`${where}: attribute ${name} is not read (not NORMAL, TANGENT, TEXCOORD_n or COLOR_n)`); continue; }
       const setNumber = m[3] === undefined ? 0 : Number(m[3]);
       if (setNumber > 255) { drop(`${where}: attribute ${name} is not read (set numbers go up to 255)`); continue; }
@@ -632,6 +649,7 @@ export class Scene {
     if (isBroken('attr-normal-invented') && !out.some((a) => a.sem === SEMANTICS.NORMAL)) { // planted break: a file without NORMAL gets one (of zeros)
       out.push({ sem: SEMANTICS.NORMAL, set: 0, ncomp: 3, norm: false, code: 0, binOffset: 0, strideBytes: 0, elementBytes: 0, data: new Float32Array(3 * p.vertexCount) });
     }
+    if (isBroken('attr-cap-before-sort')) out.sort((x, y) => maskRank(x) - maskRank(y)); // planted break: sorted after the cap
     return out;
   }
 

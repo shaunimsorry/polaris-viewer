@@ -59,6 +59,32 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
+/**
+ * The fetch of every attribute record of the primitive (up to 8), by the fast path and by the general path, for one
+ * index slot: output row 2 * i is `fetchAttrRow` of record i, row 2 * i + 1 `fetchAttrRowGeneric`. Row 16 is the count of
+ * records and the presence mask of `fmt` (bits 16 and up).
+ */
+const PATHS_ROWS = 17;
+const PATHS_WGSL = `
+@group(2) @binding(0) var<uniform> qs: array<vec4u, ${MAX_QUERIES}>;
+@group(2) @binding(1) var<storage, read_write> outv: array<vec4f>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let q = gid.x;
+  if (q >= ${MAX_QUERIES}u || qs[q].z == 0u) { return; }
+  let cv = clusterVertex(qs[q].x, qs[q].y);
+  let p = prims[cv.prim];
+  let n = min((p.fmt >> 8u) & 255u, 8u);
+  let o = q * ${PATHS_ROWS}u;
+  for (var i = 0u; i < n; i++) {
+    outv[o + 2u * i] = fetchAttrRow(p, i, cv.vertex);
+    outv[o + 2u * i + 1u] = fetchAttrRowGeneric(p, i, cv.vertex);
+  }
+  outv[o + 16u] = vec4f(f32((p.fmt >> 8u) & 255u), f32(p.fmt >> 16u), 0.0, 0.0);
+}
+`;
+
 const ATTR_NAMES = ['NORMAL', 'TANGENT', 'TEXCOORD_0', 'TEXCOORD_1', 'COLOR_0', 'COLOR_1', 'TEXCOORD_2']; // bit k of the mask
 
 // ------------------------------------------------------------------------ small maths (doubles, no engine code)
@@ -283,6 +309,51 @@ function droppedFile() {
   return { bytes: w.build(), nodes, queryNodes: [nodes[0]] };
 }
 
+/**
+ * Every attribute the engine reads, written in an order no exporter uses: COLOR_0, TEXCOORD_2, TEXCOORD_1, TANGENT,
+ * TEXCOORD_0, COLOR_1 and NORMAL last. The records of the presence mask must still be found.
+ */
+function unusualOrderFile() {
+  const w = new GlbWriter();
+  const b = box();
+  const pos = w.accessor(b.positions, 'VEC3', { min: b.min, max: b.max, target: 34962 });
+  const col0 = w.accessor(randomBytes(Uint8Array, 32, 71), 'VEC4', { normalized: true, target: 34962 });
+  const uv2 = w.accessor(randomFloats(16, 72), 'VEC2', { target: 34962 });
+  const uv1 = w.accessor(randomFloats(16, 73), 'VEC2', { target: 34962 });
+  const tangentData = randomFloats(32, 74, -1, 1);
+  for (let i = 3; i < 32; i += 4) tangentData[i] = 1;
+  const tangent = w.accessor(tangentData, 'VEC4', { target: 34962 });
+  const uv0 = w.accessor(randomFloats(16, 75), 'VEC2', { target: 34962 });
+  const col1 = w.accessor(randomBytes(Uint16Array, 32, 76), 'VEC4', { normalized: true, target: 34962 });
+  const normal = w.accessor(unitVectors(8, 77), 'VEC3', { target: 34962 });
+  const ind = w.accessor(b.indices, 'SCALAR', { target: 34963 });
+  const mesh = w.mesh([{ attributes: { POSITION: pos, COLOR_0: col0, TEXCOORD_2: uv2, TEXCOORD_1: uv1, TANGENT: tangent, TEXCOORD_0: uv0, COLOR_1: col1, NORMAL: normal }, indices: ind }]);
+  const node = w.node({ mesh, translation: [0, 1, 0], scale: [1, 2, 1] });
+  w.scene([node]);
+  return { bytes: w.build(), nodes: [node] };
+}
+
+/**
+ * A primitive that lists 255 colours (COLOR_1 .. COLOR_255) before its NORMAL and TEXCOORD_0: 257 attributes, 255 of which fit.
+ * The five attributes of the presence mask are the ones that must be kept; the two colours past the cap are named in `skipped`.
+ */
+function capFile() {
+  const w = new GlbWriter();
+  const b = box();
+  const pos = w.accessor(b.positions, 'VEC3', { min: b.min, max: b.max, target: 34962 });
+  const colour = w.accessor(randomBytes(Uint8Array, 32, 81), 'VEC4', { normalized: true, target: 34962 });
+  const normal = w.accessor(unitVectors(8, 82), 'VEC3', { target: 34962 });
+  const uv = w.accessor(randomFloats(16, 83), 'VEC2', { target: 34962 });
+  const ind = w.accessor(b.indices, 'SCALAR', { target: 34963 });
+  const attributes = { POSITION: pos };
+  for (let i = 1; i <= 255; i++) attributes[`COLOR_${i}`] = colour;
+  attributes.NORMAL = normal;
+  attributes.TEXCOORD_0 = uv;
+  const node = w.node({ mesh: w.mesh([{ attributes, indices: ind }]), translation: [0, 1, 0], scale: [1, 2, 1] });
+  w.scene([node]);
+  return { bytes: w.build(), nodes: [node] };
+}
+
 /** A box with TEXCOORD_0 and no NORMAL. */
 function noNormalFile() {
   const w = new GlbWriter();
@@ -312,7 +383,7 @@ function normalsFile(nodeSpecs) {
 // ------------------------------------------------------------------------ the compute pass
 
 /** Run the query shader for every index slot of the (single primitive of the) mesh of each node in `nodes`. */
-async function fetchAll(env, opened, nodes, maxSlots = Infinity) {
+async function fetchAll(env, opened, nodes, maxSlots = Infinity, query = { wgsl: QUERY_WGSL, rows: ROWS }) {
   const { model, info } = opened;
   const { device } = env;
   const scene = env.frame.scene;
@@ -333,7 +404,7 @@ async function fetchAll(env, opened, nodes, maxSlots = Infinity) {
   if (queries.length > MAX_QUERIES) throw new Error(`${queries.length} queries; the shader takes ${MAX_QUERIES}`);
 
   const pages = scene.pool.pages.length;
-  const code = composeShader(env.shaders.scene, ['types', 'frame', 'pool', 'pull', 'bindings', 'attrs', 'vertex'], { pages, extra: QUERY_WGSL });
+  const code = composeShader(env.shaders.scene, ['types', 'frame', 'pool', 'pull', 'bindings', 'attrs', 'vertex'], { pages, extra: query.wgsl });
   const module = device.createShaderModule({ label: 'attrs test', code });
   const ro = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } });
   const l0 = [];
@@ -357,7 +428,7 @@ async function fetchAll(env, opened, nodes, maxSlots = Infinity) {
   const qData = new Uint32Array(MAX_QUERIES * 4);
   queries.forEach((q, i) => { qData.set([q.work, q.vi, 1, 0], i * 4); });
   device.queue.writeBuffer(qBuf, 0, qData);
-  const outBuf = device.createBuffer({ size: MAX_QUERIES * ROWS * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  const outBuf = device.createBuffer({ size: MAX_QUERIES * query.rows * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
 
   const e0 = [];
   for (let i = 0; i < pages; i++) e0.push({ binding: i, resource: { buffer: scene.pool.pages[i].buffer } });
@@ -372,11 +443,11 @@ async function fetchAll(env, opened, nodes, maxSlots = Infinity) {
   pass.dispatchWorkgroups(Math.ceil(queries.length / 64));
   pass.end();
   device.queue.submit([enc.finish()]);
-  const out = new Float32Array(await readBuffer(device, outBuf, queries.length * ROWS * 16));
+  const out = new Float32Array(await readBuffer(device, outBuf, queries.length * query.rows * 16));
   frameBuf.destroy();
   qBuf.destroy();
   outBuf.destroy();
-  return queries.map((q, i) => ({ ...q, row: (k) => Array.from(out.subarray((i * ROWS + k) * 4, (i * ROWS + k) * 4 + 4)) }));
+  return queries.map((q, i) => ({ ...q, row: (k) => Array.from(out.subarray((i * query.rows + k) * 4, (i * query.rows + k) * 4 + 4)) }));
 }
 
 // ------------------------------------------------------------------------ the comparison
@@ -453,14 +524,14 @@ function nodeMatrices(model, nodes) {
 }
 
 /** Open `file` (streamed, when asked), fetch every slot of its `queryNodes` (or all its nodes) and compare with the file. */
-async function check(ctx, file, { expectRows, maxSlots, stream, inspect } = {}) {
+async function check(ctx, file, { expectRows, maxSlots, stream, inspect, query } = {}) {
   const env = await makeFrame(ctx);
   try {
     const opened = stream ? await openStreamed(env.frame, file.bytes) : await openBytes(env.frame, file.bytes);
     const nodes = file.queryNodes || file.nodes;
-    const results = await fetchAll(env, opened, nodes, maxSlots);
+    const results = await fetchAll(env, opened, nodes, maxSlots, query);
     const mats = nodeMatrices(opened.model, nodes);
-    const done = compareAll(ctx, opened, results, mats);
+    const done = query ? { slots: results.length, vertices: 0 } : compareAll(ctx, opened, results, mats); // another query shader: the test itself compares
     ctx.assert(done.slots > 0, 'no index slot was compared');
     ctx.eq(env.frame.scene.tables.prims.used, opened.info.prims + opened.info.attrRows, 'prims-table slots in use: prim records plus attribute rows');
     if (expectRows !== undefined) ctx.eq(opened.info.attrRows, expectRows, 'attribute rows');
@@ -503,6 +574,24 @@ async function inspectDropped(ctx, r) {
   ctx.eq(last, 3 | (253 << 8) | (2 << 20), 'the last record kept is TEXCOORD_253, two floats');
 }
 
+
+/** The attribute records of every primitive of the open file as the GPU holds them: { fmt, records: [{ w0, page, byte, stride }] }, by prim slot order. */
+async function readRecords(env) {
+  const scene = env.frame.scene;
+  const T = scene.tables;
+  const words = new Uint32Array(await readBuffer(env.device, T.prims.buffer, T.prims.capacity * 32));
+  return scene.primSlots.map((slot) => {
+    const fmt = words[slot * 8 + 5];
+    const count = (fmt >> 8) & 255;
+    const first = words[slot * 8 + 6];
+    const records = [];
+    for (let i = 0; i < count; i++) {
+      const at = (first + (i >> 1)) * 8 + (i & 1) * 4;
+      records.push({ w0: words[at], page: words[at + 1], byte: words[at + 2], stride: words[at + 3] });
+    }
+    return { fmt, records };
+  });
+}
 
 export const tests = [
   {
@@ -624,6 +713,77 @@ export const tests = [
       ctx.eq(about(/JOINTS_n and WEIGHTS_n/).length, 1, 'the joints and weights of two primitives');
       ctx.eq(about(/attribute TEXCOORD_(254|255) is not read/).length, 2, 'the two attributes past 255');
       ctx.eq(lines.length, 5, `skipped lines: ${lines.join(' | ')}`);
+    },
+  },
+  {
+    name: 'attrs: float attributes are read as words and give the general path\'s values and the file\'s, in tight, interleaved and offset layouts; integer ones keep the general path',
+    break: 'attr-fastpath-stride',
+    rule: async (ctx) => {
+      for (const [label, file] of [['seven attributes', sevenFile()], ['interleaved', interleavedFile()]]) {
+        const r = await check(ctx, file, { query: { wgsl: PATHS_WGSL, rows: PATHS_ROWS } });
+        let compared = 0;
+        for (const q of r.results) {
+          const records = Math.min(q.row(16)[0], 8);
+          for (let i = 0; i < records; i++) {
+            const fast = q.row(2 * i);
+            const general = q.row(2 * i + 1);
+            general.forEach((x, c) => ctx.eq(fast[c], x, `${label}: node ${q.node} slot ${q.vi} record ${i} [${c}]: the fast path gives the general path's value`));
+            compared++;
+          }
+        }
+        ctx.assert(compared > 0, `${label}: no record was compared`);
+        await check(ctx, file); // and both are the file's values (the CPU-read accessors)
+      }
+    },
+  },
+  {
+    name: 'attrs: a file that writes its attributes in an unusual order (COLOR_0, TEXCOORD_2, TEXCOORD_1, TANGENT, TEXCOORD_0, COLOR_1, NORMAL) is fetched right',
+    break: 'attr-order-unsorted',
+    rule: async (ctx) => {
+      const r = await check(ctx, unusualOrderFile(), { expectRows: 4 }); // seven attributes: four rows
+      ctx.eq(r.vertices, 8, 'vertices compared');
+      ctx.eq(r.results[0].row(1)[3], 127, 'all seven attributes are present');
+    },
+  },
+  {
+    name: 'attrs: a primitive with 257 attributes keeps NORMAL, TEXCOORD_0 and the first colours; the cap takes the others, last, and names them',
+    break: 'attr-cap-before-sort',
+    rule: async (ctx) => {
+      const r = await check(ctx, capFile(), { expectRows: 128, inspect: async (x) => { // 255 attributes: 128 rows
+        const prims = await readRecords(x.env);
+        const keys = prims[0].records.map((rec) => `${rec.w0 & 255}:${(rec.w0 >> 8) & 255}`);
+        ctx.eq(prims[0].records.length, 255, 'the attributes kept');
+        ctx.eq(keys.slice(0, 3).join(' '), '1:0 3:0 4:1', 'NORMAL, TEXCOORD_0 and COLOR_1 come first');
+        ctx.eq(keys[254], '4:253', 'the last record kept is COLOR_253, not COLOR_255');
+      } });
+      const lines = r.opened.info.skipped;
+      ctx.eq(lines.filter((l) => /attribute COLOR_(254|255) is not read/.test(l)).length, 2, `the two colours past the cap are named: ${lines.join(' | ')}`);
+      ctx.eq(lines.length, 2, 'nothing else is skipped');
+      ctx.eq(r.results[0].row(1)[3] & 5, 5, 'NORMAL and TEXCOORD_0 are present'); // bits 0 and 2
+    },
+  },
+  {
+    name: 'attrs: the presence mask in fmt is the set of NORMAL, TANGENT, TEXCOORD_0, TEXCOORD_1 and COLOR_0 the primitive\'s records hold, and those records come first in that order',
+    break: 'attr-mask-mismatch',
+    rule: async (ctx) => {
+      const order = ['1:0', '2:0', '3:0', '3:1', '4:0']; // bits 0..4
+      for (const [label, file] of [['unusual order', unusualOrderFile()], ['seven attributes', sevenFile()], ['no normal', noNormalFile()]]) {
+        await check(ctx, file, {
+          inspect: async (x) => {
+            const prims = await readRecords(x.env);
+            prims.forEach((p, k) => {
+              const keys = p.records.map((rec) => `${rec.w0 & 255}:${(rec.w0 >> 8) & 255}`);
+              const want = order.filter((o) => keys.includes(o));
+              let mask = 0;
+              for (const o of want) mask |= 1 << order.indexOf(o);
+              ctx.eq((p.fmt >>> 16) & 31, mask, `${label}, primitive ${k}: the presence mask (bits 16..20 of fmt) says which of the five are there`);
+              ctx.eq(p.fmt >>> 21, 0, `${label}, primitive ${k}: bits 21..31 of fmt are 0 (bit 31 is the planted break's)`);
+              ctx.eq(keys.slice(0, want.length).join(' '), want.join(' '), `${label}, primitive ${k}: those records come first, in the fixed order`);
+              ctx.assert(keys.slice(want.length).every((o) => !order.includes(o)), `${label}, primitive ${k}: the records after them are none of the five`);
+            });
+          },
+        });
+      }
     },
   },
 ];
