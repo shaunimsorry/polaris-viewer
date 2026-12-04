@@ -23,6 +23,12 @@
 // second group for the cull pass. The GLB's BIN goes into the pool as it is; only what the
 // GPU cannot read in place is converted on the CPU (8-bit indices, triangle strips and fans,
 // unaligned, sparse or non-float data).
+//
+// Vertex attributes other than POSITION (normal, tangent, texture coordinates, colour, joints, weights) are read in
+// place the same way. The prims table holds, after the prim records, attribute rows: a prim record's `attrSlot` is
+// the slot of its first row and `fmt` bits 8..15 its attribute count; a row is a slot with two 16-byte records
+// (semantic and set, format, pool page, byte offset, byte stride). The layout is documented in the `attrs` section of
+// src/core/wgsl/scene.wgsl, which reads it.
 
 import { GeometryPool } from './pool.js';
 import { SlotTable } from './tables.js';
@@ -34,12 +40,19 @@ export { section, poolSection, composeShader } from './shadertext.js';
 import { binBytes, binReady, binDone } from './binstream.js';
 import { isBroken } from './testhooks.js';
 
-export const NODE_FLAG = { VISIBLE: 1, MIRRORED: 2, SELECTED: 4, HIGHLIGHT: 8, COLOUR: 16 };
+// TEST_* bits are for planted breaks only (tests/attrs.test.js): src/core/scene.js sets them under the test harness and
+// never otherwise, and worldNormal in scene.wgsl reads them. They sit at the top of the word, away from the flags above.
+export const NODE_FLAG = { VISIBLE: 1, MIRRORED: 2, SELECTED: 4, HIGHLIGHT: 8, COLOUR: 16, TEST_PLAIN_NORMAL: 1 << 30, TEST_NO_MIRROR_SIGN: 0x80000000 };
 export const STRIDES = { nodes: 64, prims: 32, items: 16, materials: 64, clusters: 48, work: 8 };
 const TABLE_BINDING = { nodes: 4, prims: 5, items: 6, materials: 7, clusters: 8, work: 9 };
 const SLICE = 64 * 1024 * 1024;
 const STREAM_SLICE = 32 * 1024 * 1024; // a BIN that is still being read goes up in pieces, each as soon as it is in
 const NO_ATTR = 0xffffffff;
+const MAX_ATTRS = 255; // `fmt` bits 8..15
+const SEMANTICS = { NORMAL: 1, TANGENT: 2, TEXCOORD: 3, COLOR: 4 }; // the ids of the `attrs` section (5 and 6 are kept for JOINTS and WEIGHTS: no job reads them yet)
+const SKIN_NOTE = 'JOINTS_n and WEIGHTS_n attributes are not read (no skinning yet)';
+// glTF component type -> the code of an attribute record (0 float, 1 u8, 2 s8, 3 u16, 4 s16, 5 u32)
+const COMPONENT_CODE = { 5126: 0, 5121: 1, 5120: 2, 5123: 3, 5122: 4, 5125: 5 };
 
 /** Thrown by `untouchable` when a plan reads BIN bytes. */
 const TOUCHED = new Error('the plan needs the BIN bytes');
@@ -89,6 +102,12 @@ export function planChunks(model, binLength, pageBytes) {
     else { cur = { start: s, end: e }; chunks.push(cur); }
   }
   return chunks;
+}
+
+/** The float copy of accessor `index`, read once per planning and shared by every primitive that uses the accessor. */
+function convertOnce(model, converted, index, bin) {
+  if (!converted.has(index)) converted.set(index, readAccessorFloat(model, index, bin));
+  return converted.get(index);
 }
 
 // ------------------------------------------------------------------------- Scene
@@ -287,9 +306,10 @@ export class Scene {
       const skipped = [];
       const primKey = new Map();
       const plans = []; // one per prim slot
+      const converted = new Map(); // accessor index -> its float copy, made once however many primitives use the accessor
       for (const m of usedMeshes) {
         model.meshes[m].primitives.forEach((p, k) => {
-          const plan = this._planPrimitive(model, planBin, p, m, k, skipped);
+          const plan = this._planPrimitive(model, planBin, p, m, k, skipped, converted);
           if (plan === null) return;
           primKey.set(`${m}:${k}`, plans.length);
           plans.push(plan);
@@ -317,7 +337,12 @@ export class Scene {
     const binLength = bin ? bin.length : 0;
     const chunks = binLength > 0 ? planChunks(model, binLength, this.pool.pageBytes) : [];
     let convBytes = 0;
-    for (const p of plans) for (const d of [p.posData, p.idxData]) if (d) convBytes += align16(d.byteLength);
+    const counted = new Set(); // a copy shared by several primitives is counted, and placed, once
+    for (const p of plans) {
+      for (const d of [p.posData, p.idxData, ...p.attrs.map((a) => a.data)]) {
+        if (d && !counted.has(d)) { counted.add(d); convBytes += align16(d.byteLength); }
+      }
+    }
     const chunkBytes = chunks.reduce((n, c) => n + align16(c.end - Math.floor(c.start / 16) * 16), 0);
     if (chunks.length === 1 && this.pool.pages.length === 0 && chunkBytes + convBytes <= this.pool.pageBytes) {
       // everything in one page, with a little room; the room never makes the page bigger than a page can be
@@ -334,8 +359,11 @@ export class Scene {
       throw new Error(`BIN offset ${binOffset} is outside every pool chunk`);
     };
     let convLeft = convBytes; // converted bytes not yet placed: a new page for them is made that big
+    const placedAt = new Map(); // converted data -> the range it was placed in
     const place = (data) => { // converted data: its own range, padded to a multiple of 4 bytes for writeBuffer
+      if (placedAt.has(data) && !isBroken('attr-convert-per-prim')) return placedAt.get(data); // planted break: every primitive gets its own copy
       const r = this.pool.alloc(data.byteLength, convLeft);
+      placedAt.set(data, r);
       convLeft -= align16(data.byteLength);
       const bytes = new Uint8Array(Math.ceil(data.byteLength / 4) * 4);
       bytes.set(bytesOf(data));
@@ -364,7 +392,11 @@ export class Scene {
     t0 = performance.now();
 
     // ---- prim records
-    const primSlot0 = T.prims.alloc(plans.length || 1);
+    let attrRows = 0; // attribute rows (two records each) after the prim records
+    for (const p of plans) attrRows += Math.ceil(p.attrs.length / 2);
+    const primSlot0 = T.prims.alloc((plans.length || 1) + attrRows);
+    let rowSlot = primSlot0 + (plans.length || 1);
+    const rowPacked = isBroken('attr-row-offset'); // planted break: every attribute row of a primitive goes to its first slot
     plans.forEach((p, s) => {
       let posPage; let posByte; let posStride;
       if (p.posData) { const r = place(p.posData); posPage = r.page; posByte = r.offset; posStride = 3; }
@@ -379,12 +411,23 @@ export class Scene {
       u[at + 2] = posStride;
       u[at + 3] = idxByte;
       u[at + 4] = p.count;
-      u[at + 5] = kind | (p.mode << 2);
-      u[at + 6] = NO_ATTR;
+      u[at + 5] = kind | (p.mode << 2) | (p.attrs.length << 8);
+      u[at + 6] = p.attrs.length > 0 ? rowSlot : NO_ATTR;
       u[at + 7] = p.material;
       p.slot = primSlot0 + s;
+      p.attrs.forEach((a, i) => {
+        let page; let byte; let stride;
+        if (a.data) { const r = place(a.data); page = r.page; byte = r.offset; stride = isBroken('attr-converted-stride') ? 16 : a.ncomp * 4; } // planted break: converted data taken to be vec4
+        else { const w = where(a.binOffset); page = w.page; byte = w.byte; stride = isBroken('attr-stride-ignored') ? a.elementBytes : a.strideBytes; } // planted break: the view's stride is not used
+        const rec = (rowPacked ? rowSlot : rowSlot + (i >> 1)) * 8 + (i & 1) * 4;
+        u[rec] = a.sem | (a.set << 8) | (a.code << 16) | ((a.norm && !isBroken('attr-unorm-scale') ? 1 : 0) << 19) | (a.ncomp << 20); // planted break: normalized integers are not scaled
+        u[rec + 1] = page;
+        u[rec + 2] = byte;
+        u[rec + 3] = stride;
+      });
+      rowSlot += Math.ceil(p.attrs.length / 2);
     });
-    T.prims.mark(primSlot0, plans.length || 1);
+    T.prims.mark(primSlot0, (plans.length || 1) + attrRows);
     this.primSlots = plans.map((p) => p.slot);
     const prim = (m, k) => plans[primKey.get(`${m}:${k}`)];
 
@@ -419,7 +462,8 @@ export class Scene {
       const f = T.nodes.f32;
       const at = slot * 16;
       f.set([m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14]], at);
-      T.nodes.u32[at + 12] = NODE_FLAG.VISIBLE | (graph.mirrored[i] && !isBroken('mirror-flag-not-set') ? NODE_FLAG.MIRRORED : 0);
+      T.nodes.u32[at + 12] = NODE_FLAG.VISIBLE | (graph.mirrored[i] && !isBroken('mirror-flag-not-set') ? NODE_FLAG.MIRRORED : 0)
+        | (isBroken('normal-plain-matrix') ? NODE_FLAG.TEST_PLAIN_NORMAL : 0) | (isBroken('normal-mirror-sign') ? NODE_FLAG.TEST_NO_MIRROR_SIGN : 0); // planted breaks of worldNormal (scene.wgsl)
       T.nodes.u32[at + 13] = slot;
     });
 
@@ -487,6 +531,7 @@ export class Scene {
       nodes: graph.order.length,
       items: itemList.length,
       prims: plans.length,
+      attrRows, // attribute rows after the prim records: the prims table's used slots are prims + attrRows
       materials: nMat,
       clusters: nClusters,
       work: nWork,
@@ -506,20 +551,21 @@ export class Scene {
   }
 
   /** Decide how one primitive reaches the GPU: read in place from the BIN, or converted on the CPU. */
-  _planPrimitive(model, bin, p, mesh, k, skipped) {
+  _planPrimitive(model, bin, p, mesh, k, skipped, converted) {
     const where = `mesh ${mesh} primitive ${k}`;
     if (p.mode < 4) { skipped.push(`${where}: ${['points', 'lines', 'line loops', 'line strips'][p.mode]} are not drawn yet`); return null; }
     if (p.attributes.POSITION === undefined) { skipped.push(`${where}: no POSITION`); return null; }
     if (p.usableCount === 0) { skipped.push(`${where}: no complete triangle`); return null; }
     const pos = model.accessors[p.attributes.POSITION];
     const inBin = (a) => a.bufferView >= 0 && a.sparse === null && a.aligned && model.buffers[model.bufferViews[a.bufferView].buffer].glb;
-    const plan = { mode: 4, material: p.material, posData: null, posOffset: 0, posStrideBytes: 0, idxData: null, idxOffset: -1, idxComponent: 0, count: 0, triangles: 0 };
+    const plan = { mode: 4, material: p.material, posData: null, posOffset: 0, posStrideBytes: 0, idxData: null, idxOffset: -1, idxComponent: 0, count: 0, triangles: 0, attrs: [] };
     if (inBin(pos) && pos.componentType === 5126 && bin) {
       plan.posOffset = pos.bufferOffset;
       plan.posStrideBytes = pos.byteStride;
     } else {
-      plan.posData = readAccessorFloat(model, pos.index, bin);
+      plan.posData = convertOnce(model, converted, pos.index, bin);
     }
+    plan.attrs = this._planAttributes(model, bin, p, inBin, skipped, where, converted);
     let indexOf = (i) => i; // vertex number of index number i
     let raw = null;
     if (p.indices >= 0) {
@@ -545,6 +591,48 @@ export class Scene {
     }
     plan.mode = 4;
     return plan;
+  }
+
+  /**
+   * The attributes of a primitive other than POSITION that the GPU can be asked for: read in place from the BIN
+   * (`binOffset`, `strideBytes`) when the accessor allows it, else converted to float on the CPU (`data`, which needs
+   * the bytes, made once per accessor). NORMAL, TANGENT, TEXCOORD_n and COLOR_n are read. JOINTS_n and WEIGHTS_n are not
+   * until a skinning job needs them (so they never make a streamed load wait for the whole BIN), morph targets are not,
+   * and neither are application-specific attributes. Every attribute left out is named in `skipped`.
+   */
+  _planAttributes(model, bin, p, inBin, skipped, where, converted) {
+    const out = [];
+    const drop = (text) => { if (!isBroken('attr-drop-silent')) skipped.push(text); }; // planted break: attributes are left out without a word
+    for (const name of Object.keys(p.attributes)) {
+      if (name === 'POSITION') continue;
+      if (/^(JOINTS|WEIGHTS)_(0|[1-9]\d*)$/.test(name)) { // one note for the file, however many primitives have them
+        if (!skipped.includes(SKIN_NOTE)) drop(SKIN_NOTE);
+        continue;
+      }
+      const m = /^(NORMAL|TANGENT)$|^(TEXCOORD|COLOR)_(0|[1-9]\d*)$/.exec(name);
+      if (!m) { drop(`${where}: attribute ${name} is not read (not NORMAL, TANGENT, TEXCOORD_n or COLOR_n)`); continue; }
+      const setNumber = m[3] === undefined ? 0 : Number(m[3]);
+      if (setNumber > 255) { drop(`${where}: attribute ${name} is not read (set numbers go up to 255)`); continue; }
+      if (out.length >= MAX_ATTRS) { drop(`${where}: attribute ${name} is not read (a primitive keeps ${MAX_ATTRS} attributes)`); continue; }
+      const acc = model.accessors[p.attributes[name]];
+      if (acc.numComponents > 4 || COMPONENT_CODE[acc.componentType] === undefined) { drop(`${where}: attribute ${name} is not read (${acc.type} of component type ${acc.componentType})`); continue; }
+      const sem = SEMANTICS[m[1] || m[2]];
+      const a = { sem, set: setNumber, ncomp: acc.numComponents, norm: acc.normalized, code: 0, binOffset: 0, strideBytes: 0, elementBytes: 0, data: null };
+      if (inBin(acc) && bin) {
+        a.code = COMPONENT_CODE[acc.componentType];
+        a.binOffset = acc.bufferOffset;
+        a.strideBytes = acc.byteStride;
+        a.elementBytes = acc.elementSize;
+      } else {
+        a.data = convertOnce(model, converted, acc.index, bin); // normalized integers come out scaled, so the record says float
+        a.norm = false;
+      }
+      out.push(a);
+    }
+    if (isBroken('attr-normal-invented') && !out.some((a) => a.sem === SEMANTICS.NORMAL)) { // planted break: a file without NORMAL gets one (of zeros)
+      out.push({ sem: SEMANTICS.NORMAL, set: 0, ncomp: 3, norm: false, code: 0, binOffset: 0, strideBytes: 0, elementBytes: 0, data: new Float32Array(3 * p.vertexCount) });
+    }
+    return out;
   }
 
   /** Free the tables and the pool of this scene (what a reload leaves behind), and nothing shared. */

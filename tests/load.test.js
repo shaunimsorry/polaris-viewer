@@ -18,7 +18,7 @@
 
 import { makeFrame, readPixels, diffPictures, coverage } from './lib/engine.js';
 import { GlbWriter } from './lib/glbwriter.js';
-import { boxRow } from './lib/synth.js';
+import { boxData, boxRow } from './lib/synth.js';
 import { loadGlb } from '../src/core/gltf.js';
 import { requestGpu, trackDevice } from '../src/platform/gpu.js';
 
@@ -74,7 +74,18 @@ function convertedScene({ primitives, indices, binBytes = 0 }) {
 
 /** The two files of the open tests: different colours and counts, so a mix-up shows. */
 const fileA = () => boxRow(5, [0.9, 0.1, 0.1], { spacing: 2.5 });
-const fileB = () => boxRow(2, [0.1, 0.8, 0.2], { spacing: 4 });
+/** Two green boxes like boxRow(2, ...) but with a NORMAL on the primitive, so the prims table holds an attribute row beside each prim record. */
+const fileB = () => {
+  const w = new GlbWriter();
+  const b = boxData();
+  const pos = w.accessor(b.positions, 'VEC3', { min: b.min, max: b.max, target: 34962 });
+  const normal = w.accessor(Float32Array.from(b.positions, (v) => Math.sign(v)), 'VEC3', { target: 34962 });
+  const ind = w.accessor(b.indices, 'SCALAR', { target: 34963 });
+  const material = w.material({ pbrMetallicRoughness: { baseColorFactor: [0.1, 0.8, 0.2, 1], metallicFactor: 0 } });
+  const mesh = w.mesh([{ attributes: { POSITION: pos, NORMAL: normal }, indices: ind, material }]);
+  w.scene([w.node({ mesh, translation: [-2, 0.5, 0] }), w.node({ mesh, translation: [2, 0.5, 0] })]);
+  return w.build();
+};
 
 export const tests = [
   {
@@ -119,7 +130,8 @@ export const tests = [
         env.frame.renderFrame(); // the empty scene still draws
         const good = await parse(fileB());
         const info = await env.frame.load(good.model, good.bin);
-        ctx.eq(env.frame.scene.tables.prims.used, info.prims, 'primitive records after the next file');
+        ctx.eq(info.attrRows, 1, 'attribute rows of the next file (one attribute on its one primitive)');
+        ctx.eq(env.frame.scene.tables.prims.used, info.prims + info.attrRows, 'prims-table slots after the next file: prim records plus attribute rows');
         ctx.eq(info.firstItem, 0, 'the next file starts at the first item slot');
         const mine = await picture(env);
         const alone = await pictureAlone(ctx, fileB(), options);
