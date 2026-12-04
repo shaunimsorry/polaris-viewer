@@ -30,7 +30,7 @@
 //   * Records of the JSON that need no checking are passed through as they are
 //     (arrays like accessor min/max are not copied), so `model` shares objects with the JSON.
 //   * The model holds no geometry. `bin` bytes are an argument of the data functions.
-//   * Files whose `extensionsRequired` is not empty are refused.
+//   * Files whose `extensionsRequired` names an extension other than `UNDERSTOOD_EXTENSIONS` are refused.
 //
 // Every refusal is a GltfError whose message names the element and its index, for
 // example "accessor 12: byteOffset + size beyond bufferView 3".
@@ -69,6 +69,9 @@ export const COMPONENT_TYPES = {
 };
 
 const SHAPES = { SCALAR: [1, 1], VEC2: [1, 2], VEC3: [1, 3], VEC4: [1, 4], MAT2: [2, 2], MAT3: [3, 3], MAT4: [4, 4] }; // [columns, rows]
+
+/** Extensions a file may require: they add data that changes no geometry or material (`KHR_lights_punctual`: lights; the start sun reads them, see look.js). */
+export const UNDERSTOOD_EXTENSIONS = Object.freeze(['KHR_lights_punctual']);
 
 export const PRIMITIVE_MODES = ['POINTS', 'LINES', 'LINE_LOOP', 'LINE_STRIP', 'TRIANGLES', 'TRIANGLE_STRIP', 'TRIANGLE_FAN'];
 const MODE_MIN_COUNT = [1, 2, 2, 2, 3, 3, 3];
@@ -222,9 +225,11 @@ export function buildModel(json, opts = {}) {
   };
   const extensionsUsed = stringList(json.extensionsUsed, 'extensionsUsed');
   const extensionsRequired = stringList(json.extensionsRequired, 'extensionsRequired');
-  if (extensionsRequired.length > 0 && !isBroken('gltf-ignores-required-extensions')) {
+  // an extension that only adds data the viewer reads on the side (a light) is understood: a file may require it
+  const missing = extensionsRequired.filter((name) => !UNDERSTOOD_EXTENSIONS.includes(name) || isBroken('gltf-lights-extension-unknown')); // planted break: the lights extension is not known
+  if (missing.length > 0 && !isBroken('gltf-ignores-required-extensions')) {
     bad('extensions-required', 'extensionsRequired', null,
-      `this file requires ${extensionsRequired.join(', ')}, which this viewer cannot read, so it cannot be opened`);
+      `this file requires ${missing.join(', ')}, which this viewer cannot read, so it cannot be opened`);
   }
 
   const warnings = [];

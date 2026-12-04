@@ -20,6 +20,9 @@
 import { makeFrame, openBytes, readPixels, pixel } from './lib/engine.js';
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh } from './lib/synth.js';
+import { DEFAULT_LOOK } from '../src/core/camera.js';
+import { mountLookPanel } from '../src/ui/lookpanel.js';
+import { createHooks, createPanelContext } from '../src/ui/panelcontext.js';
 
 const deg = Math.PI / 180;
 
@@ -154,6 +157,54 @@ export const tests = [
           check('default look', looks['default look']);
         } finally { fresh.done(); }
       } finally { env.done(); }
+    },
+  },
+  {
+    name: 'look: one stop more EV100 on the slider of the Look panel halves the linear value of a plate, and the stops are the ones of the contract',
+    break: 'look-exposure-wrong',
+    rule: async (ctx) => {
+      const W = 128;
+      const H = 96;
+      const base = [0.5, 0.25, 0.1];
+      const w = new GlbWriter();
+      const mesh = addMesh(w, {
+        positions: new Float32Array([-3, 0, -3, -3, 0, 3, 3, 0, 3, 3, 0, -3]), indices: new Uint16Array([0, 1, 2, 0, 2, 3]), min: [-3, 0, -3], max: [3, 0, 3],
+      }, { material: solid(w, base) });
+      w.scene([w.node({ mesh })]);
+      const env = await makeFrame(ctx, { width: W, height: H });
+      const host = document.createElement('div');
+      document.body.append(host);
+      const hooks = createHooks(env.frame);
+      const panel = mountLookPanel(host, createPanelContext({ frame: env.frame, keys: null, input: null, modeBar: null, panels: {}, hooks }));
+      try {
+        await openBytes(env.frame, w.build());
+        env.frame.camera.setView({ target: [0, 0, 0], distance: 20, azimuth: 20 * deg, elevation: 60 * deg });
+        const slider = host.querySelector('input[data-look="ev100"]');
+        const linear = (c8) => { const c = c8 / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+        const plate = async (ev) => {
+          slider.value = String(Math.round(ev * 3)); // third stops
+          slider.dispatchEvent(new Event('input', { bubbles: true }));
+          ctx.eq(env.frame.look.ev100, ev, `the slider wrote EV ${ev}`);
+          env.frame.renderFrame();
+          const pic = await readPixels(env.device, env.target.texture, W, H);
+          return { got: pixel(pic, W, W / 2, H / 2), want: plateColour(base, { ...DEFAULT_LOOK, ev100: ev }) };
+        };
+        const at = {};
+        for (const ev of [14, 15, 16]) {
+          at[ev] = await plate(ev);
+          at[ev].want.forEach((v, i) => ctx.assert(Math.abs(at[ev].got[i] - v) <= 2, `EV ${ev}: channel ${i} is ${at[ev].got[i]}, expected ${v.toFixed(1)}`));
+        }
+        for (const [more, less] of [[14, 15], [15, 16]]) {
+          for (const i of [0, 1, 2]) {
+            const ratio = linear(at[less].got[i]) / linear(at[more].got[i]);
+            ctx.assert(Math.abs(ratio - 0.5) < 0.03, `EV ${less} against EV ${more}: channel ${i} has ${ratio.toFixed(3)} of the linear value, expected 0.5`);
+          }
+        }
+        // a third of a stop is 2^(1/3) less: the slider moves in thirds
+        slider.value = String(46);
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        ctx.assert(Math.abs(env.frame.look.ev100 - 46 / 3) < 1e-12, `one third stop up from EV 15 is ${env.frame.look.ev100}`);
+      } finally { panel.dispose(); hooks.dispose(); host.remove(); env.done(); }
     },
   },
 ];
