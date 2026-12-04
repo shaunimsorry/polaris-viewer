@@ -381,7 +381,7 @@ export const tests = [
  * leaves a gap on one side, parked boxes, and plenty of buildings behind the walls that nothing in the
  * street can see (some taller than the walls). The ground is a single quad under everything.
  */
-function streetScene() {
+export function streetScene() {
   const w = new GlbWriter();
   const mat = (rgb) => material(w, rgb);
   const box = (rgb) => addMesh(w, boxData(), { material: mat(rgb) });

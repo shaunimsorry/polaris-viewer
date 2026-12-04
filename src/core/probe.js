@@ -17,8 +17,9 @@
 // The pass draws the scene, through its own cull, into a small target with two attachments: the id
 // (`rg32uint`: work item + 1 and triangle in its cluster + 1, 0 = nothing; the work item gives the item and
 // the node by a table lookup, draw-design note section 7) and the depth (`depth32float`, reversed: 1 at the
-// near plane, 0 at the far one, compare "greater", clear 0). Stage 4 picking will use the same pass with a
-// one-texel view; now only the depth is read back.
+// near plane, 0 at the far one, compare "greater", clear 0). The pass is the class `IdPass`; it has two users, each
+// with an instance, a Culler, a frame uniform and a target of its own: the ground probe below (8 by 8 texels, only the
+// depth is read) and the picker (src/core/pick.js: one texel, the id and the depth are read).
 //
 // The ground probe is that pass looking straight down: an orthographic view about 0.2 m by 0.2 m (8 by 8
 // texels) whose top is at the height asked for and whose depth runs linearly down `range` metres. The
@@ -45,6 +46,9 @@ export const DEPTH_FORMAT = 'depth32float';
 const SECTIONS = ['types', 'frame', 'pool', 'pull', 'bindings', 'vertex'];
 const ROW_BYTES = 256; // a row of the readback buffer (the copy needs a multiple of 256)
 const DEPTH_BYTES = ROW_BYTES * PROBE_TEXELS;
+
+/** The depth rule of the core's camera (reversed: 1 at the near plane, 0 far away): what the picker uses. */
+export const REVERSED_DEPTH = Object.freeze({ compare: 'greater', clear: 0 });
 
 /**
  * The orthographic view straight down, with the members `packFrame` asks of a camera: the eye is at
@@ -75,6 +79,133 @@ export class DownView {
   }
 }
 
+/**
+ * The core's id and depth pass: the work items a Culler listed (its phase-1 lists, in the three raster buckets of the
+ * main draw) drawn into a `width` x `height` target with two attachments, the id (`rg32uint`: work item + 1 and the
+ * triangle in its cluster + 1, 0 = nothing) and the depth (`depth32float`). The pass owns its pipelines (made once: they
+ * serve every scene of the device, since the layouts are shared), its two textures and the three small buffers that say
+ * where each bucket's list starts. It does not own the Culler, the frame uniform or the readback: its user does.
+ *
+ *   const pass = new IdPass(device, shaders, { width: 1, height: 1, role: 'picker' });
+ *   await pass.init(scene, frameLayout);
+ *   pass.encode(encoder, { scene, culler, frameGroup, timed });  // after culler.encode(...), in the same encoder
+ *   pass.copyIds(encoder, buffer, offset); pass.copyDepth(encoder, buffer, offset);
+ */
+export class IdPass {
+  /**
+   * @param {GPUDevice} device
+   * @param {{ scene: string, probe: string }} shaders WGSL texts
+   * @param {{ width: number, height: number, role?: string, depth?: { compare: string, clear: number }, label?: string }} options
+   *   role: 'probe' or 'picker' (each has its own planted break for the cull modes of the buckets); depth: the compare
+   *   function and the clear value (the core's reversed depth by default)
+   */
+  constructor(device, shaders, { width, height, role = 'picker', depth = REVERSED_DEPTH, label = role } = {}) {
+    this.device = device;
+    this.shaders = shaders;
+    this.width = width;
+    this.height = height;
+    this.role = role;
+    this.depthRule = depth;
+    this.label = label;
+    this.ready = false;
+    this._lists = null; // [bucket] bind groups of the lists of one Culler
+    this._listsFor = null;
+  }
+
+  /** Make the pipelines, the textures and the bucket buffers. The scene is only asked for its layouts and the number of pool pages (both shared by every scene of the device). */
+  async init(scene, frameLayout) {
+    const dev = this.device;
+    const label = this.label;
+    this.listLayout = dev.createBindGroupLayout({
+      label: `${label} lists`,
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+      ],
+    });
+    const code = composeShader(this.shaders.scene, SECTIONS, { pages: scene.pages, extra: this.shaders.probe });
+    const module = dev.createShaderModule({ label, code });
+    const layout = dev.createPipelineLayout({ bindGroupLayouts: [scene.renderLayout, frameLayout, this.listLayout] });
+    const rule = this.depthRule;
+    const make = (bucket) => {
+      // the buckets of the main draw: cull back faces with ccw front; with cw front (mirrored nodes); no culling (double sided)
+      // planted breaks: every bucket culls back faces, ccw front (one for the probe's pass, one for the picker's)
+      const broken = this.role === 'probe' ? isBroken('probe-culls-backfaces') : isBroken('pick-culls-backfaces');
+      return dev.createRenderPipelineAsync({
+        label: `${label} bucket ${bucket}`,
+        layout,
+        vertex: { module, entryPoint: 'vs' },
+        fragment: { module, entryPoint: 'fs', targets: [{ format: ID_FORMAT }] },
+        primitive: { topology: 'triangle-list', cullMode: bucket === 2 && !broken ? 'none' : 'back', frontFace: bucket === 1 && !broken ? 'cw' : 'ccw' },
+        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: rule.compare },
+      });
+    };
+    this.pipelines = await Promise.all([0, 1, 2].map(make));
+    this.bucketBuffers = [0, 1, 2].map((b) => dev.createBuffer({ label: `${label} bucket ${b}`, size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    const size = [this.width, this.height];
+    this.idTexture = dev.createTexture({ label: `${label} id`, size, format: ID_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    this.depthTexture = dev.createTexture({ label: `${label} depth`, size, format: DEPTH_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    this.idView = this.idTexture.createView();
+    this.depthView = this.depthTexture.createView();
+    this.ready = true;
+  }
+
+  /** The bind groups of the three lists of `culler`; made again when the Culler replaced its buffers. */
+  _listGroups(culler) {
+    const draws = culler.draws(1);
+    if (this._lists && this._listsFor === draws.lists) return this._lists;
+    this._lists = this.bucketBuffers.map((buffer, b) => {
+      this.device.queue.writeBuffer(buffer, 0, new Uint32Array([b * draws.listCap, 0, 0, 0]));
+      return this.device.createBindGroup({
+        layout: this.listLayout,
+        entries: [{ binding: 0, resource: { buffer: draws.lists } }, { binding: 1, resource: { buffer } }],
+      });
+    });
+    this._listsFor = draws.lists;
+    return this._lists;
+  }
+
+  /**
+   * Record the draw of what `culler` listed (its phase-1 lists: the Culler's encode has run before this, in the same encoder).
+   * @param {GPUCommandEncoder} enc
+   * @param {{ scene: object, culler: object, frameGroup: GPUBindGroup, timed?: object }} o timed: `timestampWrites` for the pass, or none
+   */
+  encode(enc, { scene, culler, frameGroup, timed }) {
+    const lists = this._listGroups(culler);
+    const draws = culler.draws(1);
+    const pass = enc.beginRenderPass({
+      label: this.label,
+      colorAttachments: [{ view: this.idView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
+      depthStencilAttachment: { view: this.depthView, depthClearValue: this.depthRule.clear, depthLoadOp: 'clear', depthStoreOp: 'store' },
+      ...(timed ? { timestampWrites: timed } : {}),
+    });
+    pass.setBindGroup(0, scene.renderBindGroup());
+    pass.setBindGroup(1, frameGroup);
+    for (let b = 0; b < 3; b++) {
+      pass.setPipeline(this.pipelines[b]);
+      pass.setBindGroup(2, lists[b]);
+      pass.drawIndirect(draws.args, b * 16);
+    }
+    pass.end();
+  }
+
+  /** Copy the depth texels to `buffer` at `offset` (a multiple of 4), rows `bytesPerRow` apart (a multiple of 256). */
+  copyDepth(enc, buffer, offset = 0, bytesPerRow = ROW_BYTES) {
+    enc.copyTextureToBuffer({ texture: this.depthTexture, aspect: 'depth-only' }, { buffer, offset, bytesPerRow }, [this.width, this.height]);
+  }
+
+  /** Copy the id texels (two u32 each: work item + 1, triangle + 1) to `buffer` at `offset` (a multiple of 8), rows `bytesPerRow` apart (a multiple of 256). */
+  copyIds(enc, buffer, offset = 0, bytesPerRow = ROW_BYTES) {
+    enc.copyTextureToBuffer({ texture: this.idTexture }, { buffer, offset, bytesPerRow }, [this.width, this.height]);
+  }
+
+  dispose() {
+    this.ready = false;
+    for (const t of [this.idTexture, this.depthTexture]) if (t) t.destroy();
+    if (this.bucketBuffers) for (const b of this.bucketBuffers) b.destroy();
+  }
+}
+
 /** The compare function, the clear value and which texel wins, for the depth of the probe. */
 function depthRule() {
   // planted break: the compare is turned round, so that the farthest (lowest) surface wins
@@ -99,9 +230,14 @@ export class Probe {
     this.disposed = false;
     this.requests = 0;
     this.last = null; // the last answer: { y, found, roundTripMs, inFrustum, drawn }
-    this._lists = null; // [bucket] bind groups of the cull's lists
-    this._listsFor = null;
+    this.pass = null; // the IdPass (8 by 8 texels)
   }
+
+  /** The id texture of the probe's pass (tests read it). */
+  get idTexture() { return this.pass ? this.pass.idTexture : null; }
+
+  /** The depth texture of the probe's pass. */
+  get depthTexture() { return this.pass ? this.pass.depthTexture : null; }
 
   /**
    * @param {object} scene the core's Scene
@@ -118,38 +254,10 @@ export class Probe {
     this.frameBuffer = dev.createBuffer({ label: 'probe frame uniform', size: FRAME_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.frameGroup = dev.createBindGroup({ layout: frameLayout, entries: [{ binding: 0, resource: { buffer: this.frameBuffer } }] });
     this._uniform = new ArrayBuffer(FRAME_UNIFORM_BYTES);
-    this.listLayout = dev.createBindGroupLayout({
-      label: 'probe lists',
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
-      ],
-    });
     const rule = depthRule();
-    const code = composeShader(this.shaders.scene, SECTIONS, { pages: scene.pages, extra: this.shaders.probe });
-    const module = dev.createShaderModule({ label: 'probe', code });
-    const layout = dev.createPipelineLayout({ bindGroupLayouts: [scene.renderLayout, frameLayout, this.listLayout] });
-    const make = (bucket) => {
-      // the buckets of the main draw: cull back faces with ccw front; with cw front (mirrored nodes); no culling (double sided)
-      const broken = isBroken('probe-culls-backfaces'); // planted break: every bucket culls back faces, ccw front
-      return dev.createRenderPipelineAsync({
-        label: `probe bucket ${bucket}`,
-        layout,
-        vertex: { module, entryPoint: 'vs' },
-        fragment: { module, entryPoint: 'fs', targets: [{ format: ID_FORMAT }] },
-        primitive: { topology: 'triangle-list', cullMode: bucket === 2 && !broken ? 'none' : 'back', frontFace: bucket === 1 && !broken ? 'cw' : 'ccw' },
-        depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: rule.compare },
-      });
-    };
-    const [pipelines] = await Promise.all([Promise.all([0, 1, 2].map(make)), this.ownCuller.init(scene, frameLayout)]);
-    this.pipelines = pipelines;
+    this.pass = new IdPass(dev, this.shaders, { width: PROBE_TEXELS, height: PROBE_TEXELS, role: 'probe', depth: rule, label: 'probe' });
+    await Promise.all([this.pass.init(scene, frameLayout), this.ownCuller.init(scene, frameLayout)]);
     this.rule = rule;
-    this.bucketBuffers = [0, 1, 2].map((b) => dev.createBuffer({ label: `probe bucket ${b}`, size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
-    const size = [PROBE_TEXELS, PROBE_TEXELS];
-    this.idTexture = dev.createTexture({ label: 'probe id', size, format: ID_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-    this.depthTexture = dev.createTexture({ label: 'probe depth', size, format: DEPTH_FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-    this.idView = this.idTexture.createView();
-    this.depthView = this.depthTexture.createView();
     // the depth rows, then the cull's counters (in frustum, drawn in phase 1)
     this.staging = dev.createBuffer({ label: 'probe readback', size: DEPTH_BYTES + 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     this.ready = true;
@@ -158,22 +266,6 @@ export class Probe {
   /** A new file (or none): the cull's buffers for `numWork` work items. */
   configure(numWork) {
     if (this.ownCuller) this.ownCuller.configure(numWork);
-    this._lists = null;
-  }
-
-  /** The bind groups of the three lists of the cull; made again when the cull replaced its buffers. */
-  _listGroups() {
-    const draws = this.culler.draws(1);
-    if (this._lists && this._listsFor === draws.lists) return this._lists;
-    this._lists = this.bucketBuffers.map((buffer, b) => {
-      this.device.queue.writeBuffer(buffer, 0, new Uint32Array([b * draws.listCap, 0, 0, 0]));
-      return this.device.createBindGroup({
-        layout: this.listLayout,
-        entries: [{ binding: 0, resource: { buffer: draws.lists } }, { binding: 1, resource: { buffer } }],
-      });
-    });
-    this._listsFor = draws.lists;
-    return this._lists;
   }
 
   /** The numbers of the last answers for the frame timer: GPU ms (cull plus draw) when the adapter times it, the round trip, the clusters. */
@@ -209,29 +301,14 @@ export class Probe {
     const view = new DownView({ x, z, top, range });
     packFrame(view, DEFAULT_LOOK, { width: PROBE_TEXELS, height: PROBE_TEXELS }, culler.uniformInfo(), this._uniform);
     dev.queue.writeBuffer(this.frameBuffer, 0, this._uniform);
-    const lists = this._listGroups();
-    const draws = culler.draws(1);
     const enc = dev.createCommandEncoder({ label: 'probe' });
     if (this.timing) this.timing.begin();
     // planted break (probe-shares-main-culler): the view's culler runs its two phases, and rewrites its history
     if (culler.twoPhase) { culler.encodeFirst(enc, { scene, frameGroup: this.frameGroup }); culler.encodeSecond(enc, { scene, frameGroup: this.frameGroup }); }
     else culler.encode(enc, { scene, frameGroup: this.frameGroup, timing: this.timing });
     const timed = this.timing && this.timing.writes('draw', 'both');
-    const pass = enc.beginRenderPass({
-      label: 'probe',
-      colorAttachments: [{ view: this.idView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
-      depthStencilAttachment: { view: this.depthView, depthClearValue: this.rule.clear, depthLoadOp: 'clear', depthStoreOp: 'store' },
-      ...(timed ? { timestampWrites: timed } : {}),
-    });
-    pass.setBindGroup(0, scene.renderBindGroup());
-    pass.setBindGroup(1, this.frameGroup);
-    for (let b = 0; b < 3; b++) {
-      pass.setPipeline(this.pipelines[b]);
-      pass.setBindGroup(2, lists[b]);
-      pass.drawIndirect(draws.args, b * 16);
-    }
-    pass.end();
-    enc.copyTextureToBuffer({ texture: this.depthTexture, aspect: 'depth-only' }, { buffer: this.staging, bytesPerRow: ROW_BYTES }, [PROBE_TEXELS, PROBE_TEXELS]);
+    this.pass.encode(enc, { scene, culler, frameGroup: this.frameGroup, timed });
+    this.pass.copyDepth(enc, this.staging, 0, ROW_BYTES);
     enc.copyBufferToBuffer(culler.buf.stats, 0, this.staging, DEPTH_BYTES, 16);
     if (this.timing) this.timing.resolve(enc);
     dev.queue.submit([enc.finish()]);
@@ -272,8 +349,8 @@ export class Probe {
   dispose() {
     this.disposed = true;
     this.ready = false;
-    for (const t of [this.idTexture, this.depthTexture, this.staging, this.frameBuffer]) if (t) t.destroy();
-    if (this.bucketBuffers) for (const b of this.bucketBuffers) b.destroy();
+    for (const t of [this.staging, this.frameBuffer]) if (t) t.destroy();
+    if (this.pass) this.pass.dispose();
     if (this.ownCuller) this.ownCuller.dispose();
   }
 }

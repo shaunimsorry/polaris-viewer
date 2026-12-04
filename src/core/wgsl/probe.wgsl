@@ -15,8 +15,8 @@
 // The id and depth pass of the core (architecture note, sections 9 and 13): the work items the cull
 // listed are drawn into a small target that holds, per texel, the work item and the triangle inside its
 // cluster (both plus one, so 0 means nothing was drawn) and the depth. The work item gives the item and so
-// the node by a table lookup at read time. The ground probe looks straight down with it; picking will
-// use the same pass with a one-texel view. A shader module is the sections `types`, `frame`, `pool`,
+// the node by a table lookup at read time. The ground probe looks straight down with it; the picker
+// (src/core/pick.js) uses the same pass with a one-texel view. A shader module is the sections `types`, `frame`, `pool`,
 // `pull`, `bindings` and `vertex` of scene.wgsl followed by this file; the vertex is pulled by the same
 // `clusterVertex` as the picture's. One drawIndirect per raster bucket: instance i
 // is the work item lists[bucket.x + i], and each instance has 3 * CLUSTER_TRIS vertices.

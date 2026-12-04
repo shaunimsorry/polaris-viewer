@@ -231,9 +231,22 @@ export function groupTotals(model, graph) {
 }
 
 /**
+ * A node name as it is written in a key: a backslash before each `/`, `[`, `]` and `\`, and before a `#` at the start, so that the
+ * separator, the `[k]` suffix and the `#k` of an unnamed node can only come from the rule below. A root "a/b" and a child "b" of the
+ * root "a" are `a\/b` and `a/b`; the siblings "x", "x" and "x[0]" are `x[0]`, `x[1]` and `x\[0\]`; a node named "#2" is `\#2` and an
+ * unnamed one at position 2 is `#2`. A name without those characters (and not starting with `#`) is written as it is.
+ */
+export function escapeName(name) {
+  if (isBroken('nodekey-unescaped')) return name; // planted break: names are written as they are, so keys can collide
+  const escaped = name.replace(/[\\/[\]]/g, '\\$&');
+  return escaped[0] === '#' ? `\\${escaped}` : escaped;
+}
+
+/**
  * The identity key of node `i` (architecture note, section 3.4): the names from the scene root down,
- * joined with "/". An unnamed node is `#<its position among its siblings>`; siblings that share a name
- * are `name[k]`, k counting from 0 in order.
+ * joined with "/", each name written with `escapeName` (a backslash before `/`, `[`, `]`, `\` and a leading `#`). An unnamed node is
+ * `#<its position among its siblings>`; siblings that share a name are `name[k]`, k counting from 0 in order.
+ * The keys of the nodes of a file are all distinct.
  */
 export function nodeKey(model, graph, i) {
   const parts = [];
@@ -245,7 +258,7 @@ export function nodeKey(model, graph, i) {
       parts.push(`#${siblings.indexOf(at)}`);
     } else {
       const same = siblings.filter((s) => model.nodes[s].name === name);
-      parts.push(same.length > 1 && !isBroken('nodekey-ignores-duplicates') ? `${name}[${same.indexOf(at)}]` : name);
+      parts.push(same.length > 1 && !isBroken('nodekey-ignores-duplicates') ? `${escapeName(name)}[${same.indexOf(at)}]` : escapeName(name));
     }
     if (siblings === graph.roots) break;
   }
