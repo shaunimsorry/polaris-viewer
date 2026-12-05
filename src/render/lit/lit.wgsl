@@ -130,6 +130,29 @@ struct Shaded {
   alpha: f32,
 }
 
+/**
+ * The light the ground sends back up (the look's `bounce`, in `horizon.w`: the ground's albedo, 0 = off): the sky light of a surface, so the ambient occlusion
+ * darkens it and a shadow never touches it. The ground is lit by the sun (its elevation's sine, the horizontal illuminance) and by the sky, and sends
+ * `bounce` of that on to the surfaces that face down, `(1 - n.y) / 2` of it (the opposite half of the sky's `(1 + n.y) / 2`: a wall gets half, a face that
+ * looks up none, exactly: `n.y` is 1 there). Up is +Y: the scene's up axis, which every axis preset names and none of them turns. The diffuse weight is
+ * the one `litRadiance` gives its sky light (one minus the specular lobe's albedo, times the diffuse colour), so the BRDF term gates it the same way; it
+ * goes with the sky ambient term.
+ */
+fn groundBounce(l: Look, n: vec3f, v: vec3f, base: vec3f, metallic: f32, roughness: f32, sunVisible: f32) -> vec3f {
+  let rho = l.horizon.w;
+  if (!(rho > 0.0) || !lookTerm(l, TERM_SKY_AMBIENT)) { return vec3f(0.0); }
+  let below = max(0.5 - 0.5 * n.y, 0.0);
+  let incident = vec3f(l.sun.w * max(l.sun.y, 0.0)) + l.sky.w * l.sky.xyz;
+  var diffuse = base;
+  if (lookTerm(l, TERM_BRDF)) {
+    let r = clamp(roughness, SHADING_MIN_ROUGHNESS, 1.0);
+    let nv = max(dot(n, v), 1e-4);
+    let f0 = mix(vec3f(DIELECTRIC_F0), base, metallic);
+    diffuse = (vec3f(1.0) - envBrdfApprox(f0, r, nv)) * base * (1.0 - metallic);
+  }
+  return diffuse * DIFFUSE_NORM * (rho * below) * incident;
+}
+
 fn shade(i: VOut, front: bool) -> Shaded {
   let look = litu.look;
   let ndc = ndcOf(i.pos.xy, litu.view.size.xy);
@@ -167,7 +190,8 @@ fn shade(i: VOut, front: bool) -> Shaded {
   var sunVisible = 1.0;
   if (lookTerm(look, TERM_SHADOWS)) { sunVisible = shadowAt(i.rel, s.n, dist); }
   let lit = litRadiance(look, s.n, -ray.dir, s.base, s.metallic, s.roughness, sunVisible);
-  let sky = lit.sky * s.occlusion;
+  let bounce = groundBounce(look, s.n, -ray.dir, s.base, s.metallic, s.roughness, sunVisible);
+  let sky = (lit.sky + bounce) * s.occlusion; // the ground's light is part of the sky share (the alpha below), so AO darkens it and the shadows do not
   var radiance = lit.radiance - lit.sky + sky + s.emissive / ex; // emissive is display-referred: this value times the exposure is the emissive factor
   var skyShare = sky;
   if (lookTerm(look, TERM_HAZE)) {

@@ -295,14 +295,14 @@ export const tests = [
         drag(control(h.el, 'sunLux'), 40000);
         drag(control(h.el, 'skyLux'), 5000);
         drag(control(h.el, 'ev100'), 12 * 3);
-        drag(control(h.el, 'aoRadius'), 3);
+        drag(control(h.el, 'aoRadius'), 2);
         drag(control(h.el, 'hazeVisibility'), 40);
         drag(control(h.el, 'aoPolicy'), 'still', 'change');
         f.setLook({ terms: 1 + 2 }); // a weak GPU's mask (a page sets it), and a sun slider held down
         ctx.eq(f.look.sunMoving, true, 'a sun slider is held');
         ctx.eq(f.look.ev100, 12, 'the exposure slider wrote EV 12');
         ctx.eq(f.look.sunLux, 40000, 'the sun illuminance');
-        ctx.eq(f.look.aoRadius, 3, 'the AO radius');
+        ctx.eq(f.look.aoRadius, 2, 'the AO radius');
         ctx.eq(f.look.hazeVisibility, 40000, 'the haze visibility, in metres');
         ctx.eq(f.look.aoPolicy, 'still', 'the AO policy');
         h.el.querySelector('button.lp-reset').click();
@@ -311,7 +311,7 @@ export const tests = [
         ctx.eq(f.look.skyLux, 15000, 'sky lux after Reset');
         ctx.eq(fmt(f.look.skyColour), fmt([0.72, 0.84, 1.0]), 'sky colour after Reset');
         ctx.eq(bitsOf(f.look.sunDirection), bitsOf(DEFAULT_SUN), 'sun vector after Reset');
-        ctx.eq(f.look.aoRadius, 1, 'AO radius after Reset');
+        ctx.eq(f.look.aoRadius, 3, 'AO radius after Reset');
         ctx.eq(f.look.aoStrength, 1, 'AO strength after Reset');
         ctx.eq(f.look.aoPolicy, 'auto', 'AO policy after Reset: the default is automatic (owner decision D3)');
         ctx.eq(f.look.terms, 127, 'the term mask after Reset: every term allowed');
@@ -322,6 +322,23 @@ export const tests = [
         ctx.eq(f.look.hazeScaleHeight, 1000, 'haze scale height after Reset');
         ctx.eq(control(h.el, 'ev100').value, '45', 'the exposure slider follows Reset (45 third stops)');
         ctx.eq(control(h.el, 'aoPolicy').value, 'auto', 'the AO list follows Reset');
+      } finally { panel.dispose(); h.done(); }
+    },
+  },
+  {
+    name: 'sun: the ground bounce slider writes `bounce` (and shows it), and Reset gives the default 0.2 back, in the look and on the slider',
+    break: 'bounce-reset-missing',
+    rule: async (ctx) => {
+      const h = host();
+      const f = stubFrame();
+      const panel = mountLookPanel(h.el, { frame: f });
+      try {
+        ctx.eq(f.look.bounce, undefined, '(the stub look is the camera default, which has no bounce: the panel and the packer fill in 0.2)');
+        drag(control(h.el, 'bounce'), 0.65);
+        ctx.eq(f.look.bounce, 0.65, 'the slider wrote the bounce');
+        h.el.querySelector('button.lp-reset').click();
+        ctx.eq(f.look.bounce, 0.2, 'bounce after Reset');
+        ctx.eq(Number(control(h.el, 'bounce').value), 0.2, 'the slider follows Reset');
       } finally { panel.dispose(); h.done(); }
     },
   },
@@ -350,7 +367,7 @@ export const tests = [
       // 2. a GPU reads every field by its name, from the bytes the packer wrote
       const look = {
         sunDirection: [0.3, 0.8, 0.5].map((c) => c / Math.hypot(0.3, 0.8, 0.5)), sunLux: 80000, skyColour: [0.5, 0.7, 1.0], skyLux: 20000, ev100: 13,
-        sunDiameter: 0.01, hazeVisibility: 10000, hazeScaleHeight: 700, hazeBaseHeight: 5, aoRadius: 2.5, aoStrength: 0.75, aoPolicy: 'still', shadowSize: 4096, shadowSizeOthers: 2048,
+        sunDiameter: 0.01, hazeVisibility: 10000, hazeScaleHeight: 700, hazeBaseHeight: 5, aoRadius: 2.5, aoStrength: 0.75, aoPolicy: 'still', shadowSize: 4096, shadowSizeOthers: 2048, bounce: 0.35,
       };
       const toggles = { shadows: true, ao: false, sky: true, wire: true };
       const dir = look.sunDirection;
@@ -359,7 +376,7 @@ export const tests = [
         sun: [...dir, 80000],
         sunDisc: [0.01, Math.cos(half), 2 * Math.PI * (1 - Math.cos(half)), 0],
         sky: [0.5, 0.7, 1.0, 20000],
-        horizon: [0.75, 0.85, 1.0, 0], // the colour halfway to white
+        horizon: [0.75, 0.85, 1.0, 0.35], // the colour halfway to white, and the ground bounce's albedo
         exposure: [1 / (1.2 * 2 ** 13), 13, 0, 0],
         haze: [3.912 / 10000, 700, 5, 10000],
         ao: [2.5, 0.75, 1, 0],

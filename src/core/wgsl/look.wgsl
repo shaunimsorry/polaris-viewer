@@ -39,7 +39,7 @@ struct Look {
   sun: vec4f,      // xyz: unit direction toward the sun, w: illuminance (lux)
   sunDisc: vec4f,  // x: angular diameter (radians), y: cos of the angular radius, z: solid angle (steradians), w: 0
   sky: vec4f,      // xyz: sky colour (linear), w: sky illuminance on a horizontal plane (lux)
-  horizon: vec4f,  // xyz: the colour at the horizon (linear), w: 0
+  horizon: vec4f,  // xyz: the colour at the horizon (linear), w: the ground bounce (the ground's albedo, 0 turns it off; the look's `bounce`, read by groundBounce in lit.wgsl)
   exposure: vec4f, // x: exposure, y: EV100, zw: 0
   haze: vec4f,     // x: sigma0 (1/m) = 3.912 / visibility, y: scale height (m), z: base height h0 (m), w: visibility (m)
   ao: vec4f,       // x: radius (m), y: strength, z: policy (0 always, 1 when the view is still, 2 auto: always on a strong GPU, once after the camera stops on a weak one), w: 0

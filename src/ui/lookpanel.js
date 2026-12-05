@@ -190,7 +190,11 @@ export function mountLookPanel(host, ctx) {
     name: 'skyLux', label: 'Sky illuminance', min: LOOK_RANGES.skyLux[0], max: LOOK_RANGES.skyLux[1], step: 500, format: lux,
     onValue: (v) => write({ skyLux: v }),
   });
-  sky.append(skyLux.row);
+  const bounce = slider({
+    name: 'bounce', label: 'Ground bounce', min: LOOK_RANGES.bounce[0], max: LOOK_RANGES.bounce[1], step: 0.05, format: (v) => v.toFixed(2),
+    onValue: (v) => write({ bounce: v }),
+  });
+  sky.append(skyLux.row, bounce.row);
 
   const lighting = el('section', 'lp-sec');
   lighting.append(el('h3', '', 'Lighting presets'));
@@ -318,6 +322,7 @@ export function mountLookPanel(host, ctx) {
     elevation.set(Math.max(LOOK_RANGES.elevation[0], Math.min(LOOK_RANGES.elevation[1], angles.elevation)), `${Math.round(angles.elevation)}°`);
     sunLux.set(look.sunLux);
     skyLux.set(look.skyLux);
+    bounce.set(look.bounce);
     ev.set(look.ev100);
     markPresets(look);
     for (const c of controls) c.set(look);

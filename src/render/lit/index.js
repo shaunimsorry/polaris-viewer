@@ -130,6 +130,16 @@ export function litText(text, { wire = false, tex = false } = {}) {
   }).join('\n');
   if (isBroken('lit-sky-share-wrong')) out = patch(out, 'var a = clamp(luminanceOf(skyShare) / max(luminanceOf(radiance), 1e-12), 0.0, 1.0);', 'var a = 1.0;'); // planted break: every pixel is all sky light, the AO would darken the sun's share
   if (isBroken('lit-back-normal-not-flipped')) out = patch(out, '    if (!front) { n = -n; }\n', ''); // planted break: the normal of the back of a double-sided face points away from the viewer
+  if (isBroken('bounce-ignores-up-axis')) out = patch(out, 'let below = max(0.5 - 0.5 * n.y, 0.0);', 'let below = max(0.5 - 0.5 * n.z, 0.0);'); // planted break: the ground is below along Z, as in a Z-up file, not along the scene's up
+  if (isBroken('bounce-in-sun-share')) out = patch(out, 'return diffuse * DIFFUSE_NORM * (rho * below) * incident;', 'return diffuse * DIFFUSE_NORM * (rho * below) * incident * sunVisible;'); // planted break: the bounce goes with the sun's share, so a shadow takes it away
+  if (isBroken('bounce-on-up-face')) out = patch(out, 'let below = max(0.5 - 0.5 * n.y, 0.0);', 'let below = max(0.5 - 0.5 * n.y, 0.25);'); // planted break: a face that looks up still gets a quarter of the ground's light
+  if (isBroken('bounce-ignores-metallic')) out = patch(out, 'diffuse = (vec3f(1.0) - envBrdfApprox(f0, r, nv)) * base * (1.0 - metallic);', 'diffuse = (vec3f(1.0) - envBrdfApprox(f0, r, nv)) * base;'); // planted break: the bounce forgets the metal's missing diffuse, so metal glows in the shade
+  if (isBroken('bounce-outside-ao')) { // planted break: the bounce is added to the radiance, outside the sky term, so the AO (which scales the sky share) does not darken it
+    out = patch(out, 'let sky = (lit.sky + bounce) * s.occlusion;', 'let sky = lit.sky * s.occlusion;');
+    out = patch(out, 'var radiance = lit.radiance - lit.sky + sky + s.emissive / ex;', 'var radiance = lit.radiance - lit.sky + sky + bounce + s.emissive / ex;');
+  }
+  if (isBroken('bounce-flag-ignored')) out = patch(out, 'if (!(rho > 0.0) || !lookTerm(l, TERM_SKY_AMBIENT)) { return vec3f(0.0); }', 'if (!(rho > 0.0)) { return vec3f(0.0); }'); // planted break: the sky-ambient flag does not switch the bounce off
+  if (isBroken('bounce-half-energy')) out = patch(out, 'return diffuse * DIFFUSE_NORM * (rho * below) * incident;', 'return diffuse * DIFFUSE_NORM * (rho * below * 0.5) * incident;'); // planted break: half the ground's light comes back, so a wall under bounce 1 is not a uniform world's
   if (isBroken('lit-mask-ignores-alpha')) out = patch(out, 'u32(clamp(s.alpha * 4.0 + dither, 0.0, 4.0))', 'u32(clamp(4.0 + dither, 0.0, 4.0))'); // planted break: a masked surface covers every sample
   return out;
 }

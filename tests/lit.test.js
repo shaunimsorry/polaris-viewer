@@ -36,8 +36,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 /** The exposure that is 1 (EV100 = -log2(1.2)), so that the HDR target holds the radiance itself. */
 const EV_UNIT = -Math.log2(1.2);
 
-/** A look with the given fields over a lightless base: no sun, no sky, exposure 1, white sky colour. */
-const lookOf = (patch = {}) => ({ ...DEFAULT_LOOK, sunLux: 0, skyLux: 0, skyColour: [1, 1, 1], ev100: EV_UNIT, ...patch });
+/** A look with the given fields over a lightless base: no sun, no sky, exposure 1, white sky colour, no ground bounce (the tests of the sun, the sky and the BRDF are about those lights; `tests/bounce.test.js` is about the bounce). */
+const lookOf = (patch = {}) => ({ ...DEFAULT_LOOK, sunLux: 0, skyLux: 0, skyColour: [1, 1, 1], ev100: EV_UNIT, bounce: 0, ...patch });
 
 /** A frame with the Lit renderer (and Flat, which is shown first); `hooks` are the hooks of `createLitRenderer`. `env.lit` is the renderer once it is made. */
 async function makeEnv(ctx, { width = SIZE, height = SIZE, hooks, ...rest } = {}) {

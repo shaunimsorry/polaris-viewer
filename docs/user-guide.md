@@ -46,6 +46,7 @@ The Look tab (right panel, N) sets the light the picture is drawn with:
 
 - **Sun**: its direction (azimuth and elevation, in the axis names chosen) and its brightness in lux.
 - **Sky**: its brightness in lux.
+- **Ground bounce**: how much of the light that falls on the ground the ground sends back up, as its albedo (0 to 1, 0.2 by default; 0 turns it off). It lights faces that look down or sideways, such as shaded walls, so shade does not go black; faces that look up get none. Lit only.
 - **Exposure** (EV100), like a camera's: higher is darker.
 - **Lighting presets**: Sun (the default look), Overcast, Indoor and Night. Each sets the sun, the sky and the exposure together, so none of them washes the picture out. The EV slider alone changes only the exposure.
 - **Reset** gives the default look back.

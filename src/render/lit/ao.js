@@ -91,6 +91,7 @@ export function aoTexts(shaders, { msaa = 4 } = {}) {
   if (msaa <= 1) kernel = patch(kernel, 'texture_depth_multisampled_2d', 'texture_depth_2d');
   if (isBroken('ao-normal-flipped')) kernel = patch(kernel, 'let nv = cross(down, right);', 'let nv = cross(right, down);'); // planted break: the normal points away from the viewer
   if (isBroken('ao-self-occlusion-bias')) kernel = patch(kernel, 'dot(n, h) * inverseSqrt(dist2) - AO_BIAS', 'dot(n, h) * inverseSqrt(dist2) + AO_BIAS'); // planted break: the bias is added, so every tap of a flat surface is above the horizon
+  if (isBroken('ao-no-thickness')) kernel = patch(kernel, 'let thick = clamp((AO_THICK_END * radius - nearer) / ((AO_THICK_END - AO_THICK_START) * radius), 0.0, 1.0);', 'let thick = 1.0;'); // planted break: the depth-thickness fade is off, a plate in front of a wall counts in full
   if (isBroken('ao-sky-nan')) kernel = patch(kernel, 'return select(d, 0.0, b < 0x30800000u || b >= 0x7f800000u);', 'return d;'); // planted break: a depth that is NaN (what the AMD gave for the sky) is not turned into the sky
   let read = source;
   if (isBroken('ao-applied-to-sun')) read = patch(read, 'return pow(max(sum / weights, 1e-4), aop.look.y);', 'let share = textureLoad(hdr, pixel, 0).a;\n  let ao = pow(max(sum / weights, 1e-4), aop.look.y);\n  return select(ao, 1.0 - (1.0 - ao) / share, share > 0.001);'); // planted break: the occlusion cancels the composite's sky share, so it darkens the sun's light too

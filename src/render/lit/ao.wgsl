@@ -27,10 +27,14 @@
 //   the horizons 2 slices (screen directions a quarter turn apart) x 2 sides x 4 steps up to the radius (projected to pixels, at most 32 texels), the
 //                directions and the step offsets from a 4x4 pattern over the texels (16 patterns x 4 directions: 64 directions round the circle; the blur is wider
 //                than the pattern). A tap at the texel t has the position S (its own pixel's); H = S - P, s = n.H/|H| is the sine of the angle of S above the
-//                tangent plane; the horizon on one side is the highest s seen, and what each new highest adds is weighted by 1 - |H|^2 / R^2 (taps outside
+//                tangent plane; the horizon on one side is the highest s seen, and what each new highest adds is weighted by 1 up to the distance AO_FALLOFF_START * R and falling linearly to 0 at R (taps outside
 //                the radius, on the sky or off the picture are skipped). The sine is taken above a bias (AO_BIAS: surfaces that are curved or finely tessellated,
 //                a plane seen at a grazing angle, would otherwise darken themselves);
 //   the result   1 - the mean of the four sides' sums, over (1 - AO_BIAS).
+// The depth-thickness fade (public technique, our own code): the tap's weight is also multiplied by clamp((AO_THICK_END * R - e) / ((AO_THICK_END - AO_THICK_START) * R), 0, 1)
+// where e is how much nearer to the camera the tap's surface is than the centre's (the distance from the eye in a perspective view, the depth difference in metres in an
+// orthographic one; e <= 0 for a tap that is behind or level): 1 up to 0.3 R, 0 from 0.6 R. A tap that is faded moves the horizon only by its weight (the horizon
+// becomes mix(top, s, weight)), so it does not hide a real occluder behind it.
 // A texel on the sky, or whose normal cannot be made (no neighbour on an axis), is 1.
 
 const AO_PI: f32 = 3.14159265358979;
@@ -39,6 +43,11 @@ const AO_BIAS: f32 = 0.1;
 /** The most the radius reaches, in texels of the half-size texture (64 pixels of the picture). */
 const AO_MAX_TEXELS: f32 = 32.0;
 const AO_STEPS: i32 = 4;
+/** The part of the radius inside which a tap has its full weight; from there to the radius the weight falls linearly to 0 (the quadratic 1 - |H|^2 / R^2 it replaced halved a corner's effect by 0.7 R). */
+const AO_FALLOFF_START: f32 = 0.6;
+/** The depth-thickness fade: a tap whose surface is nearer to the camera than the centre's by up to AO_THICK_START * R keeps its weight; from there the weight falls linearly to 0 at AO_THICK_END * R (a plate in front of a wall is not the wall's own corner). */
+const AO_THICK_START: f32 = 0.3;
+const AO_THICK_END: f32 = 0.6;
 
 @group(0) @binding(0) var<uniform> aop: AoParams;
 @group(0) @binding(1) var aoDepth: texture_depth_multisampled_2d; // ao.js makes it `texture_depth_2d` for a frame without MSAA
@@ -156,8 +165,10 @@ fn fsKernel(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         if (dist2 >= radius * radius || dist2 < 1e-12) { continue; }
         let s = dot(n, h) * inverseSqrt(dist2) - AO_BIAS;
         if (s > top) {
-          sum += (s - top) * (1.0 - dist2 / (radius * radius));
-          top = s;
+          let nearer = select(length(p) - length(p + h), (dt - d0) * aop.look.w, aop.look.w > 0.0);
+          let thick = clamp((AO_THICK_END * radius - nearer) / ((AO_THICK_END - AO_THICK_START) * radius), 0.0, 1.0);
+          sum += (s - top) * thick * clamp((radius - sqrt(dist2)) / ((1.0 - AO_FALLOFF_START) * radius), 0.0, 1.0);
+          top = mix(top, s, thick);
         }
       }
       total += sum;

@@ -444,23 +444,31 @@ export const tests = [
       const terms = TERMS.brdf | TERMS.skyAmbient | TERMS.ao;
       const env = await makeEnv(ctx);
       try {
-        await setUp(ctx, env, cornerFile(), { look: lookOf({ skyColour: [1, 1, 1], skyLux: 4000, terms }) });
+        await setUp(ctx, env, cornerFile(), { look: lookOf({ skyColour: [1, 1, 1], skyLux: 4000, terms, bounce: 0 }) }); // bounce 0: the ground's light is sky light too (the sun's own bounce would be left in the "sun only" picture)
         const w = env.target.width;
         const on = await shot(env);
         env.frame.setToggles({ ao: false });
         const off = await shot(env);
         env.frame.setLook({ skyLux: 0 });
         const sunOnly = await shot(env);
+        // the corner line (y = 0, z = -5) is a row of the picture: on it the MSAA resolve of the wall and the floor mixes two pixels' share and colour (mean(colour) x mean(share)
+        // is not mean(colour x share)), which can be 2 levels under the sun light alone; everywhere else a pixel has one surface and must be within 1 level
+        const lineRow = pixelOf(env.frame.camera, [0, 0, -5], w, env.target.height)[1];
         let darker = 0;
-        let worst = 0;
+        let worstAway = 0; let whereAway = [0, 0];
+        let worstLine = 0; let whereLine = [0, 0];
         for (let i = 0; i < on.length; i += 4) {
+          const x = (i / 4) % w; const y = Math.floor(i / 4 / w);
+          const onLine = Math.abs(y - lineRow) <= 1;
           for (let c = 0; c < 3; c++) {
-            if (on[i + c] < sunOnly[i + c] - 1) worst = Math.max(worst, sunOnly[i + c] - on[i + c]);
+            const lost = sunOnly[i + c] - on[i + c];
+            if (onLine) { if (lost > worstLine) { worstLine = lost; whereLine = [x, y]; } } else if (lost > worstAway) { worstAway = lost; whereAway = [x, y]; }
             if (on[i + c] < off[i + c] - 2) darker++;
           }
         }
         ctx.assert(darker >= 20, `the occlusion darkens the corner: ${darker} channel values are under their value without it`);
-        ctx.assert(worst === 0, `a pixel is darker than its sun light alone by up to ${worst} levels: the sun's light was occluded too (picture width ${w})`);
+        ctx.assert(worstAway <= 1, `a pixel away from the corner line (row ${lineRow} +-1) is darker than its sun light alone by ${worstAway} levels at ${whereAway}: the sun's light was occluded too (at most 1; picture width ${w})`);
+        ctx.assert(worstLine <= 2, `a pixel on the corner line (row ${lineRow} +-1) is darker than its sun light alone by ${worstLine} levels at ${whereLine} (at most 2: the MSAA resolve of two surfaces' share and colour)`);
       } finally { env.done(); }
     },
   },
@@ -505,7 +513,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       const width = 128; const height = 96;
       for (const [name, matrix] of [['perspective', perspectiveMatrix([0, -0.3, -1], width / height)], ['orthographic', orthoMatrix([0, -0.5, -1], { hw: 6, hh: 4.5, d0: 1, range: 60 })]]) {
         const depths = planeDepths(matrix, width, height);
-        const r = await runChain(ctx, { matrix, depths, width, height });
+        const r = await runChain(ctx, { matrix, depths, width, height, look: lookOf({ aoRadius: 1 }) }); // 1 m: the far points below are placed out of that radius (the default is 3 m)
         ctx.assert(r.ao.every((v) => v >= 0 && v <= 1), `${name}: every texel of the occlusion is a number in 0..1`);
         // texels on the floor and the wall that are far from the corner must be open, the ones close to it dark
         const floorNear = texelOf(matrix, [0, -1.6, -3.7], width, height);
@@ -763,6 +771,42 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
         ctx.assert(worst <= 1, `the plate differs by up to ${worst} levels from its picture without the occlusion, at ${where} (at most 1)`);
         // and the corner behind it is dark: the scene has something to leak
+        const wall = pixelOf(cam, [0, 0.3, -5], w, h);
+        ctx.assert(sum3(at(on, w, wall)) < 0.8 * sum3(at(off, w, wall)), `the wall 0.3 m above the corner is darker with the occlusion: ${sum3(at(on, w, wall))} against ${sum3(at(off, w, wall))}`);
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'ao: at the default radius of 3 m a plate 2 m in front of a wall (not touching it) leaves the wall within 2 levels of its value without the occlusion: a tap that is much nearer to the camera than the centre fades out',
+    break: 'ao-no-thickness',
+    rule: async (ctx) => {
+      // the sky is the one light, the strength 8; the wall beside the plate (x = +-2, 3 m up, out of the floor's reach) has the plate's edge 2.06 m in front of it, inside the radius
+      const terms = TERMS.brdf | TERMS.skyAmbient | TERMS.ao;
+      const env = await makeEnv(ctx, { width: 320, height: 240 });
+      try {
+        await setUp(ctx, env, plateFile(), { eye: [0, 2.2, 1], look: lookOf({ sunLux: 0, skyLux: 20000, ev100: 13, terms, aoRadius: 3, aoStrength: 8, bounce: 0 }) });
+        const w = env.target.width;
+        const h = env.target.height;
+        const cam = env.frame.camera;
+        const on = await shot(env);
+        env.frame.setToggles({ ao: false });
+        const off = await shot(env);
+        let worst = 0;
+        let where = [0, 0];
+        for (const x of [-2.2, -2, 2, 2.2]) {
+          const [px, py] = pixelOf(cam, [x, 3, -5], w, h);
+          ctx.assert(px > 4 && px < w - 5 && py > 4 && py < h - 5, `the wall point (${x}, 3, -5) is on the screen at ${px},${py}`);
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              for (let c = 0; c < 3; c++) {
+                const i = ((py + dy) * w + px + dx) * 4 + c;
+                if (off[i] - on[i] > worst) { worst = off[i] - on[i]; where = [px + dx, py + dy]; }
+              }
+            }
+          }
+        }
+        ctx.assert(worst <= 2, `the wall beside the plate is darker by up to ${worst} levels with the occlusion than without, at ${where} (at most 2)`);
+        // and the occlusion is there: the corner at the foot of the wall is dark
         const wall = pixelOf(cam, [0, 0.3, -5], w, h);
         ctx.assert(sum3(at(on, w, wall)) < 0.8 * sum3(at(off, w, wall)), `the wall 0.3 m above the corner is darker with the occlusion: ${sum3(at(on, w, wall))} against ${sum3(at(off, w, wall))}`);
       } finally { env.done(); }

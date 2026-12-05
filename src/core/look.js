@@ -61,7 +61,8 @@ export const LOOK_EXTRAS = Object.freeze({
   hazeVisibility: 25000, // Koschmieder visibility (sigma0 = 3.912 / visibility)
   hazeScaleHeight: 1000, // the height over which the density falls by e
   hazeBaseHeight: 0, // the height h0 where the density is sigma0
-  aoRadius: 1,
+  aoRadius: 3, // metres; the falloff is linear from 0.6 R (ao.wgsl)
+  bounce: 0.2, // the ground's albedo for the light it sends back up on to faces that look down (Lit's sky share); 0 turns it off; packed in horizon.w
   aoStrength: 1,
   aoPolicy: 'auto', // when AO is drawn: 'auto' (always on a strong GPU, once after the camera stops on a weak one; owner decision D3), 'always' or 'still' (only when the view stands still)
   shadowSize: 2048, // texels of the shadow map side of the nearest cascade (C0); the Look uniform's shadow.x
@@ -134,6 +135,7 @@ export const LOOK_RANGES = Object.freeze({
   hazeVisibility: [1000, 100000],
   hazeScaleHeight: [100, 5000],
   aoRadius: [0.1, 5],
+  bounce: [0, 1],
   aoStrength: [0, 2],
 });
 
@@ -153,6 +155,7 @@ export function resetPatch() {
     ...LOOK_EXTRAS,
   };
   if (isBroken('look-reset-incomplete')) delete patch.ev100; // planted break: Reset leaves the exposure where it was
+  if (isBroken('bounce-reset-missing')) delete patch.bounce; // planted break: Reset leaves the ground bounce where the slider put it
   return patch;
 }
 
@@ -201,7 +204,7 @@ export const LOOK_LAYOUT = Object.freeze([
   ['sun', 'vec4f', 0], // xyz: unit direction toward the sun, w: illuminance (lux)
   ['sunDisc', 'vec4f', 16], // x: angular diameter (rad), y: cos of the angular radius, z: solid angle (sr)
   ['sky', 'vec4f', 32], // xyz: sky colour (linear), w: sky illuminance (lux)
-  ['horizon', 'vec4f', 48], // xyz: the colour at the horizon (linear)
+  ['horizon', 'vec4f', 48], // xyz: the colour at the horizon (linear), w: the ground bounce's albedo (`bounce`; look.wgsl's comment says 0: the field was added here)
   ['exposure', 'vec4f', 64], // x: exposure (1 / (1.2 * 2^EV100)), y: EV100
   ['haze', 'vec4f', 80], // x: sigma0 (1/m), y: scale height (m), z: base height (m), w: visibility (m)
   ['ao', 'vec4f', 96], // x: radius (m), y: strength, z: policy (0 always, 1 when still, 2 auto)
@@ -250,7 +253,8 @@ export function packLook(look, toggles = {}, out = new ArrayBuffer(LOOK_UNIFORM_
   f32.set([L.sunDiameter, Math.cos(half), 2 * Math.PI * (1 - Math.cos(half)), 0], at('sunDisc'));
   f32.set([L.skyColour[0], L.skyColour[1], L.skyColour[2], L.skyLux], at('sky'));
   const horizon = horizonOf(L.skyColour);
-  f32.set([horizon[0], horizon[1], horizon[2], 0], at('horizon'));
+  const bounce = Math.max(0, Number.isFinite(L.bounce) ? L.bounce : LOOK_EXTRAS.bounce);
+  f32.set([horizon[0], horizon[1], horizon[2], isBroken('bounce-not-packed') ? 0 : bounce], at('horizon')); // planted break: the ground bounce is not written, so the slider does nothing
   f32.set([exposureOf(L.ev100), L.ev100, 0, 0], at('exposure'));
   f32.set([3.912 / L.hazeVisibility, L.hazeScaleHeight, L.hazeBaseHeight, L.hazeVisibility], at('haze'));
   let policy = Object.prototype.hasOwnProperty.call(AO_POLICIES, L.aoPolicy) ? AO_POLICIES[L.aoPolicy] : AO_POLICIES[LOOK_EXTRAS.aoPolicy]; // a policy it does not know is the default
