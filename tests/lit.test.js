@@ -21,6 +21,7 @@ import { makeFrame, openBytes, readBuffer, readPixels, shaders as loadTestShader
 import { GlbWriter } from './lib/glbwriter.js';
 import { addMesh, boxData, gridData } from './lib/synth.js';
 import { createSolidRenderer, SOLID_WGSL } from '../src/render/solid/index.js';
+import { spyShaderTexts } from '../src/render/lit/shadows.js';
 import { createLitRenderer, invertMat4, litText, LIT_WGSL, metallicTextureBits, packLit, shadingText, skyConstants } from '../src/render/lit/index.js';
 import { LOOK_UNIFORM_BYTES, TERMS, horizonOf, packLook } from '../src/core/look.js';
 import { Camera, DEFAULT_LOOK, exposureOf } from '../src/core/camera.js';
@@ -250,6 +251,30 @@ async function runKernel(ctx, kernel, { look = null, input, matrix = new Float32
     return new Float32Array(await readBuffer(device, outBuf, outCount * 16));
   } finally { lookBuf.destroy(); inBuf.destroy(); outBuf.destroy(); matBuf.destroy(); }
 }
+
+/**
+ * The stub texts of the three files the hooks own, as they were at e7bcfcf (the commit that registered Lit, before J5, J6 and J7c replaced them): the hook spy brings these and
+ * its own entries, so its layouts hold nothing but what the spy declares, whatever the real lookups bind. (`spyShaderTexts` puts them in place of the real texts.)
+ */
+const STUB_TEXTS = {
+  shadowlookup: `fn shadowAt(rel: vec3f, n: vec3f, dist: f32) -> f32 {
+  return 1.0;
+}`,
+  aoread: `fn aoAt(pixel: vec2u) -> f32 {
+  return 1.0;
+}`,
+  material: `fn surfaceOf(si: SurfaceIn) -> Surface {
+  var s: Surface;
+  s.base = si.base;
+  s.metallic = si.metallic;
+  s.roughness = si.roughness;
+  s.emissive = si.emissive;
+  s.n = si.n;
+  s.occlusion = 1.0;
+  s.alpha = 1.0;
+  return s;
+}`,
+};
 
 // ------------------------------------------------------------------------ spies for the hooks of section 8.3
 
@@ -756,12 +781,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     },
   },
   {
-    name: 'lit: each hook of the call sites is called in its place: shadows before the view\'s cull 1, blend after the opaque buckets, AO between the resolve and the composite; the layouts follow what the hooks declare, and progress is the smallest of theirs',
+    name: 'lit: each hook of the call sites is called in its place, in an environment with the stub texts of the lookups (the layouts of the spy are the only ones): shadows before the view\'s cull 1, blend after the opaque buckets, AO between the resolve and the composite; the layouts follow what the hooks declare, and progress is the smallest of theirs',
     break: 'lit-hook-not-called',
     rule: async (ctx) => {
       const log = [];
       const spy = spyHooks(log, { progress: [0.7, 0.4, 0.9], needsDepth: true });
-      const env = await makeEnv(ctx, { hooks: { shadows: spy.shadows, ao: spy.ao, materials: spy.materials } });
+      testShaders ||= await loadTestShaders([LIT_WGSL]);
+      const env = await makeEnv(ctx, { hooks: { shadows: spy.shadows, ao: spy.ao, materials: spy.materials }, extra: { shaders: spyShaderTexts(testShaders, STUB_TEXTS) } });
       try {
         await openBytes(env.frame, cardFile());
         env.frame.camera.setLookFrom([0, 10, 0], [0, -1, 0], [0, 0, -1]);
@@ -789,6 +815,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         ctx.eq(env.lit.progress(), 0.4, 'progress is the smallest of the hooks\'');
         ctx.eq(env.frame.progress(), 0.4, 'and so is the frame\'s while Lit is shown');
         await env.device.queue.onSubmittedWorkDone(); // a GPU error (a layout the hooks' entries do not fit, a draw out of range) is a failure of the run
+      } finally { env.done(); }
+    },
+  },
+  {
+    name: 'lit: the environment of the hook spy brings the stub texts of the three lookups and its own entries: Lit is shown with the layouts of the spy whatever the real lookups bind (the real texts give a shader that these layouts do not fit)',
+    break: 'lit-spy-real-wgsl',
+    rule: async (ctx) => {
+      testShaders ||= await loadTestShaders([LIT_WGSL]);
+      const spy = spyHooks([], { progress: [1, 1, 1] });
+      const env = await makeEnv(ctx, { hooks: { shadows: spy.shadows, ao: spy.ao, materials: spy.materials }, extra: { shaders: spyShaderTexts(testShaders, STUB_TEXTS) } });
+      try {
+        await openBytes(env.frame, cardFile());
+        env.frame.camera.setLookFrom([0, 10, 0], [0, -1, 0], [0, 0, -1]);
+        ctx.assert(await showMode(env.frame, 'lit'), 'Lit is shown with the spy hooks');
+        await env.device.queue.onSubmittedWorkDone();
       } finally { env.done(); }
     },
   },
